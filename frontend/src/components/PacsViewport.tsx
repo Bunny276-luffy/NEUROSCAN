@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useRef, useEffect, useCallback, useState } from 'react';
-import { Upload, Loader2, RefreshCw } from 'lucide-react';
+import { Upload, Loader2, RefreshCw, FolderOpen } from 'lucide-react';
 
 export interface HeatmapPoint {
   x: number;
@@ -29,6 +29,58 @@ interface PacsViewportProps {
   ttaPasses?: number;
   inferenceMs?: number;
   onFileSelected: (file: File) => void;
+  onFilesSelected?: (files: File[]) => void;
+  processingLabel?: string;
+}
+
+async function readAllFilesFromDataTransfer(dt: DataTransfer): Promise<File[]> {
+  const items = dt.items;
+  if (!items || items.length === 0) {
+    return Array.from(dt.files || []);
+  }
+  const files: File[] = [];
+
+  const traverseEntry = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.isFile) {
+      const f = await new Promise<File>((resolve, reject) => {
+        (entry as FileSystemFileEntry).file(resolve, reject);
+      });
+      files.push(f);
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      const readAllEntries = async (): Promise<FileSystemEntry[]> => {
+        const all: FileSystemEntry[] = [];
+        while (true) {
+          const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
+            reader.readEntries(resolve, reject);
+          });
+          if (!batch.length) break;
+          all.push(...batch);
+        }
+        return all;
+      };
+      const entries = await readAllEntries();
+      for (const child of entries) {
+        await traverseEntry(child);
+      }
+    }
+  };
+
+  const entries: FileSystemEntry[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === 'file' && typeof item.webkitGetAsEntry === 'function') {
+      const entry = item.webkitGetAsEntry();
+      if (entry) entries.push(entry);
+    }
+  }
+  if (entries.length > 0) {
+    for (const e of entries) {
+      await traverseEntry(e);
+    }
+    return files;
+  }
+  return Array.from(dt.files || []);
 }
 
 export function PacsViewport({
@@ -45,9 +97,12 @@ export function PacsViewport({
   ttaPasses,
   inferenceMs,
   onFileSelected,
+  onFilesSelected,
+  processingLabel,
 }: PacsViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const [showCore, setShowCore] = useState(true);
   const [showMean, setShowMean] = useState(true);
@@ -190,16 +245,37 @@ export function PacsViewport({
     drawFrame();
   }, [drawFrame]);
 
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+  const dispatchFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    if (files.length === 1) {
+      onFileSelected(files[0]);
+    } else if (onFilesSelected) {
+      onFilesSelected(files);
+    } else {
+      onFileSelected(files[0]);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    const f = e.dataTransfer.files?.[0];
-    if (f) onFileSelected(f);
+    const files = await readAllFilesFromDataTransfer(e.dataTransfer);
+    dispatchFiles(files);
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    if (f) onFileSelected(f);
+    const files = Array.from(e.target.files || []);
+    dispatchFiles(files);
+    e.target.value = '';
+  };
+
+  const handleFolderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length > 0 && onFilesSelected) {
+      onFilesSelected(files);
+    } else {
+      dispatchFiles(files);
+    }
     e.target.value = '';
   };
 
@@ -255,6 +331,16 @@ export function PacsViewport({
 
           <button
             type="button"
+            onClick={() => folderInputRef.current?.click()}
+            disabled={isProcessing}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[#161B26] hover:bg-[#1E2633] border border-[#2C3749] text-[#E2E8F0] rounded transition-colors disabled:opacity-50"
+          >
+            <FolderOpen size={12} />
+            Load Stack
+          </button>
+
+          <button
+            type="button"
             onClick={() => inputRef.current?.click()}
             disabled={isProcessing}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[#161B26] hover:bg-[#1E2633] border border-[#2C3749] text-[#E2E8F0] rounded transition-colors disabled:opacity-50"
@@ -280,23 +366,52 @@ export function PacsViewport({
         <input
           ref={inputRef}
           type="file"
-          accept="image/*,.dcm,.tif,.tiff"
+          multiple
+          accept="image/*,.dcm,.dicom,.tif,.tiff"
           className="hidden"
           onChange={handleInputChange}
         />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          // @ts-expect-error webkitdirectory is supported in Chromium/Safari/Firefox
+          webkitdirectory=""
+          directory=""
+          className="hidden"
+          onChange={handleFolderChange}
+        />
 
         {!displaySrc ? (
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            className="w-full max-w-md border border-dashed border-[#2C3749] hover:border-sky-500/60 bg-[#0B0E14] rounded-md px-8 py-12 flex flex-col items-center gap-3 transition-colors"
-          >
+          <div className="w-full max-w-md border border-dashed border-[#2C3749] hover:border-sky-500/60 bg-[#0B0E14] rounded-md px-8 py-10 flex flex-col items-center gap-4 transition-colors">
             <Upload size={24} className="text-[#64748B]" />
             <div className="text-center">
-              <p className="text-sm font-medium text-[#E2E8F0]">Drop Brain MRI or DICOM slice</p>
-              <p className="text-xs text-[#64748B] mt-1 font-mono">PNG · JPEG · TIFF · DICOM (.dcm) · max 50 MB</p>
+              <p className="text-sm font-medium text-[#E2E8F0]">
+                Drop a single MRI slice or entire patient folder (20+ slices)
+              </p>
+              <p className="text-xs text-[#64748B] mt-1 font-mono">
+                PNG · JPEG · TIFF · DICOM (.dcm) · auto Z-sort · skips *_mask
+              </p>
             </div>
-          </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => inputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#161B26] hover:bg-[#1E2633] border border-[#2C3749] text-[#E2E8F0] rounded transition-colors"
+              >
+                <Upload size={12} />
+                Select File(s)
+              </button>
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B0E14] hover:bg-[#161B26] border border-[#2C3749] text-sky-300 rounded transition-colors"
+              >
+                <FolderOpen size={12} />
+                Select Patient Folder
+              </button>
+            </div>
+          </div>
         ) : (
           <canvas
             ref={canvasRef}
@@ -310,7 +425,7 @@ export function PacsViewport({
           <div className="absolute inset-0 bg-[#06080C]/75 flex items-center justify-center">
             <div className="flex items-center gap-2.5 bg-[#12161F] border border-[#2C3749] px-4 py-2.5 rounded text-xs font-mono text-[#E2E8F0]">
               <Loader2 size={14} className="animate-spin text-sky-400" />
-              Running 4-way TTA + Conformal Risk Control…
+              {processingLabel || 'Running 4-way TTA + Conformal Risk Control…'}
             </div>
           </div>
         )}

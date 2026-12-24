@@ -22,15 +22,23 @@
 
 Real, unedited captures from the live running Next.js + FastAPI + ONNX Runtime stack analyzing an **unseen held-out TCGA-LGG Brain MRI patient** (`TCGA_DU_7298`, slice `11`) and enforcing OOD/organ safety guards:
 
-### 1. Clinical PACS Workstation — 3-Zone CRC, Uncertainty & UP-Radiomics Table
+### 1. 3D Volumetric + Multi-Planar (`Axial | Coronal | Sagittal`) Tumor Pinpoint View
+![NEUROSCAN 3D Volumetric + MPR Quad View](docs/screenshots/volume_3d_mpr_quad.png)
+*Bulk multi-slice upload of an entire **64-file TCGA-LGG patient folder** (`TCGA_DU_7298_19910324`: 32 MRI slices shuffled out of order + 32 `*_mask.tif` files auto-skipped). The workstation auto-sorts into anatomical Z-order, runs batched 2.5D ONNX inference + 3-Zone CRC in **~7.6 s** on CPU, encodes the full `32×256×256` volume compactly (`1.01 MB` intensity + `22.9 KB` lossless mask via gzip), and renders a 360°-rotatable 3D volumetric brain/tumor pinpoint synchronized with **Axial, Coronal, and Sagittal** crosshair planes, tumor-presence Z-scrubber ticks, and the **3D Tumor Pinpoint** inspector (`Left Frontoparietal`, centroid `(167.8, 134.2, 12.4)`, peak slice `#13`, range `#8–#19`, `94.32 cm³` mean volume).*
+
+### 2. Full-Viewport Axial Stack Mode (with Synchronized Z-Scrubber)
+![NEUROSCAN Axial Stack View](docs/screenshots/volume_axial_stack.png)
+*Switch cleanly between `3D Volume + MPR Quad View` and `Axial Stack` to inspect any slice at full magnification with clickable crosshairs and area-scaled tumor indicator ticks along the Z-scrubber.*
+
+### 3. Single-Slice Clinical PACS Workstation — 3-Zone CRC, Uncertainty & UP-Radiomics Table
 ![NEUROSCAN Clinical PACS Workstation](docs/screenshots/dashboard_crc_hero.png)
 *Single-viewport split radiology workstation (`Scan Analysis` tab): large dark DICOM-style viewport with `Core` / `Mean` / `90% Safety` / `Uncertainty` toggles and opacity slider, paired with the structured right inspector (`Peak Tumor Prob`, `Empirical FNR Bound ≤ 10%`, `Epistemic MI`, `Aleatoric Entropy`, 3-zone areas, compact `UP-Radiomics` table with `CV ≤ 10%` filter, and collapsible grounded Q&A drawer).*
 
-### 2. Dedicated Persistent Radiologist Review Queue (`Review Queue` Tab)
+### 4. Dedicated Persistent Radiologist Review Queue (`Review Queue` Tab)
 ![NEUROSCAN Radiologist Review Queue](docs/screenshots/up_radiomics_and_queue.png)
 *Tabular SQLite-backed review queue capturing OOD rejections and high-epistemic scans with explicit disposition actions (`Confirm` / `Benign` / `Repeat`).*
 
-### 3. Strict Multi-Organ Registry — Zero Silent Fallback Guard
+### 5. Strict Multi-Organ Registry — Zero Silent Fallback Guard
 ![NEUROSCAN Strict Multi-Organ HTTP 404 Guard](docs/screenshots/strict_organ_404_guard.png)
 *Selecting an organ without dedicated ONNX weights (`Lung CT [Unavailable]`, `Liver CT`, `Prostate MRI`) returns an explicit HTTP 404 error banner instead of silently falling back to Brain MRI weights.*
 
@@ -145,8 +153,20 @@ Dashboard: `http://localhost:3000`
 ### 3. Tests
 ```bash
 cd backend
-python -m pytest -v   # 27/27 passing
+python -m pytest -v   # 36/36 passing
 ```
+
+---
+
+## Bulk Multi-Slice Volumetric Inference (`POST /api/v1/analyze-volume`)
+
+Single-slice analysis (`POST /api/v1/analyze`) remains fully preserved alongside the volumetric stack endpoint:
+
+- **Bulk Upload & Auto-Filtering**: Accepts `files: List[UploadFile]` (`.dcm`, `.tif`/`.tiff`, `.png`, `.jpg` — including entire patient folders via drag-and-drop or **Select Patient Folder**). Automatically skips ground-truth `*_mask` / `*_seg` / `*_label` files and non-imaging sidecars.
+- **Anatomical Z-Order Assembly**: Sorts slices by DICOM `SliceLocation` / `ImagePositionPatient[2]` → DICOM `InstanceNumber` → trailing numeric filename index (e.g., `_1.tif` → `_2.tif` ... `_32.tif`) → natural lexicographical order.
+- **True 2.5D Tensor Construction & Batched ONNX Inference**: Builds `[z-1, z, z+1]` 3-channel tensors with edge clamping for grayscale stacks (`2.5D_triplet`), preserves 3-channel multimodal inputs (pre/FLAIR/post) for TCGA-style RGB MRI stacks (`2.5D_multimodal_stack`, verified `~0.85` Dice vs `~0.29` Dice when collapsing channels), and applies Z-neighbor probability consistency smoothing across the sorted `(Z, H, W)` volume.
+- **3D Tumor Pinpoint Summary**: Uses 3D connected-component analysis to isolate the primary lesion mass from disconnected edge artifacts and reports 3D centroid `(x, y, z)`, affected slice range `[z_start, z_end]`, `peak_slice_index`, Core / Mean / 90% Outer Safety volumes in `cm³` (DICOM voxel spacing or documented `1×1×3 mm` calibration), and radiological hemisphere/region label.
+- **Compact 60fps MPR & 3D Streaming**: Encodes intensity and lossless nested 3-zone mask volumes (`0=bg, 1=outer, 2=mean, 3=core`) with gzip + base64; the Next.js frontend decodes directly in-browser via `DecompressionStream('gzip')` for smooth 360° 3D rotation and synchronized **Axial / Coronal / Sagittal** crosshair scrubbing.
 
 ---
 
@@ -192,7 +212,7 @@ NEUROSCAN-main/
 │   │   ├── organ_registry.py          # Strict zero-fallback multi-organ ONNX registry
 │   │   └── unet_25d.py                # UNet25DDropBlock & DiceFocalBoundaryLoss
 │   ├── routers/
-│   │   ├── analysis.py                # /analyze, /organs, /benchmarks, /review-queue, /report
+│   │   ├── analysis.py                # /analyze, /analyze-volume, /organs, /benchmarks, /review-queue, /report
 │   │   ├── comparison.py              # Temporal scan comparison & VDT
 │   │   └── vqa.py                     # Grounded SSE clinical research Q&A
 │   ├── services/
@@ -201,14 +221,15 @@ NEUROSCAN-main/
 │   │   ├── ood_gate.py                # Decoded pixel OOD / non-scan gate
 │   │   ├── report_generator.py        # ReportLab PDF with embedded CRC PNG & UP-Radiomics
 │   │   ├── up_radiomics.py            # Multi-mask perturbation CV% radiomics filter
-│   │   └── upload_validator.py        # Magic-byte & path-traversal validator
-│   ├── tests/                         # 27 comprehensive pytest checks
+│   │   ├── upload_validator.py        # Magic-byte & path-traversal validator
+│   │   └── volume_assembly.py         # Auto Z-sort, _mask filter, 2.5D stack, 3D pinpoint, gzip codec
+│   ├── tests/                         # 36 comprehensive pytest checks (incl. volumetric 2.5D & 3D)
 │   └── training/
 │       └── train_and_calibrate_mri.py # End-to-end training, CRC calibration & ONNX export
 ├── docs/screenshots/                  # Live UI screenshots embedded in this README
 └── frontend/src/
-    ├── app/page.tsx                   # Main Next.js 16 dashboard
-    └── components/                    # CRC viz, UP-Radiomics, Uncertainty, Review Queue, VQA
+    ├── app/page.tsx                   # Main Next.js 16 workstation (single-slice + bulk 3D volume)
+    └── components/                    # PacsViewport, MprQuadViewport, Volume3DCanvas, volumeUtils, Queue, VQA
 ```
 
 ---

@@ -32,6 +32,12 @@ from services.conformal_crc import (
     render_three_zone_overlay_png_b64,
 )
 from services.up_radiomics import generate_perturbed_masks, up_radiomics
+from services.volume_assembly import (
+    apply_z_context_smoothing,
+    build_25d_volume_tensors,
+    compute_3d_tumor_pinpoint,
+    encode_compact_volume,
+)
 
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -443,6 +449,303 @@ class InferenceModelONNX:
                     })
 
         return bounding_boxes, heatmap_points
+
+    def analyze_volume(
+        self,
+        volume_gray: np.ndarray,
+        volume_rgb: Optional[np.ndarray] = None,
+        filenames: Optional[List[str]] = None,
+        voxel_spacing: Optional[Dict[str, Any]] = None,
+        sort_source: str = "filename_numeric_index",
+        skipped_masks: Optional[List[str]] = None,
+        organ: str = "BRAIN",
+        alpha: float = 0.10,
+        batch_size: int = 8,
+    ) -> Dict[str, Any]:
+        """
+        Run fast batched 2.5D volumetric ONNX inference across a Z-sorted 3D stack (Z, H, W),
+        producing strictly nested 3-zone CRC masks, BALD uncertainty decomposition,
+        3D Tumor Pinpoint summary, volume-level UP-Radiomics, and compact gzip volume payload.
+        """
+        start_time = time.time()
+        organ_key = organ.upper().strip()
+
+        # 1. Strict organ routing — zero silent fallback
+        session: ort.InferenceSession = organ_router.get_session(organ_key)
+        model_path: str = organ_router.get_model_path(organ_key)
+        input_name: str = session.get_inputs()[0].name
+        resolution: Tuple[int, int] = ORGAN_RESOLUTIONS.get(organ_key, (256, 256))
+        h, w = resolution
+
+        Z, src_h, src_w = volume_gray.shape
+        if (src_h, src_w) != (h, w):
+            volume_gray = np.stack(
+                [cv2.resize(volume_gray[z], (w, h), interpolation=cv2.INTER_LINEAR) for z in range(Z)],
+                axis=0,
+            ).astype(np.uint8)
+            if volume_rgb is not None:
+                volume_rgb = np.stack(
+                    [cv2.resize(volume_rgb[z], (w, h), interpolation=cv2.INTER_LINEAR) for z in range(Z)],
+                    axis=0,
+                ).astype(np.uint8)
+
+        cal_params = load_calibration_params()
+        norm_mode = str(cal_params.get("normalization", "imagenet"))
+
+        # 2. Build 2.5D [z-1, z, z+1] (or multimodal 3ch + Z-context smoothing) tensors
+        tensors, context_mode, is_multimodal = build_25d_volume_tensors(
+            volume_gray, volume_rgb=volume_rgb, norm_mode=norm_mode
+        )
+
+        # 3. Fast batched TTA x perturbation passes (4 passes for balanced speed & BALD MI)
+        tta_specs = [
+            (False, False, False),  # clean identity
+            (True, False, False),   # clean horizontal flip
+            (False, False, True),   # subtle perturbation identity
+            (True, False, True),    # subtle perturbation hflip
+        ]
+        rng = np.random.default_rng(42)
+        pass_probs: List[np.ndarray] = []
+
+        for hflip, vflip, perturb in tta_specs:
+            x_pass = tensors
+            if hflip:
+                x_pass = np.flip(x_pass, axis=3).copy()
+            if vflip:
+                x_pass = np.flip(x_pass, axis=2).copy()
+            if perturb:
+                jitter = rng.normal(0.0, 0.03, x_pass.shape).astype(np.float32)
+                scale = float(rng.uniform(0.97, 1.03))
+                x_pass = (x_pass * scale + jitter).astype(np.float32)
+
+            chunks: List[np.ndarray] = []
+            for start_i in range(0, Z, batch_size):
+                batch_x = np.ascontiguousarray(x_pass[start_i : start_i + batch_size])
+                logits = session.run(None, {input_name: batch_x})[0][:, 0]
+                chunks.append(_sigmoid(logits.astype(np.float32)))
+            p_vol = np.concatenate(chunks, axis=0)  # [Z, H', W']
+
+            if vflip:
+                p_vol = np.flip(p_vol, axis=1)
+            if hflip:
+                p_vol = np.flip(p_vol, axis=2)
+            if p_vol.shape[1:] != (h, w):
+                p_vol = np.stack(
+                    [cv2.resize(p_vol[z], (w, h), interpolation=cv2.INTER_LINEAR) for z in range(Z)],
+                    axis=0,
+                ).astype(np.float32)
+            pass_probs.append(p_vol)
+
+        stacked = np.stack(pass_probs, axis=0)  # [4, Z, H, W]
+        raw_mean_prob = np.mean(stacked, axis=0).astype(np.float32)
+        # Apply lightweight [z-1, z, z+1] 2.5D probability consistency across stack
+        mean_prob_vol = apply_z_context_smoothing(raw_mean_prob, neighbor_weight=0.10 if Z >= 3 else 0.0)
+
+        # 4. Information-theoretic BALD uncertainty decomposition across the volume
+        pred_entropy_vol = _binary_entropy(raw_mean_prob)
+        aleatoric_vol = np.mean(_binary_entropy(stacked), axis=0)
+        epistemic_mi_vol = np.maximum(0.0, pred_entropy_vol - aleatoric_vol)
+
+        # 5. Strictly nested 3-Zone Conformal Risk Control across every slice
+        if "lambda_hat" in cal_params and abs(float(cal_params.get("alpha", alpha)) - alpha) < 1e-6:
+            lambda_hat = float(cal_params["lambda_hat"])
+            crc_calibrated = True
+        else:
+            lambda_hat = float(np.clip(1.0 - 2.0 * alpha, 0.50, 0.95))
+            crc_calibrated = False
+
+        tau_core = 0.70
+        tau_mean = 0.50
+        tau_outer = float(np.clip(1.0 - lambda_hat, 0.0, tau_mean))
+
+        core_vol = (mean_prob_vol >= tau_core).astype(np.uint8)
+        mean_vol = (mean_prob_vol >= tau_mean).astype(np.uint8)
+        outer_vol = (mean_prob_vol >= tau_outer).astype(np.uint8)
+        # Guarantee strict nesting: core <= mean <= outer
+        mean_vol = np.logical_or(mean_vol, core_vol).astype(np.uint8)
+        outer_vol = np.logical_or(outer_vol, mean_vol).astype(np.uint8)
+
+        # 6. 3D Connected-Component Tumor Pinpoint Summary
+        spacing = voxel_spacing or {"x_mm": 1.0, "y_mm": 1.0, "z_mm": 3.0, "voxel_volume_mm3": 3.0, "source": "default_1x1x3mm_calibration"}
+        pinpoint = compute_3d_tumor_pinpoint(
+            mean_prob_vol=mean_prob_vol,
+            core_vol=core_vol,
+            mean_vol=mean_vol,
+            outer_vol=outer_vol,
+            gray_vol=volume_gray,
+            voxel_spacing=spacing,
+        )
+
+        # 7. Per-slice stats for Z-scrubber tumor indicator ticks & instant readouts
+        slice_stats: List[Dict[str, Any]] = []
+        for z in range(Z):
+            pz = mean_prob_vol[z]
+            cz = core_vol[z]
+            mz = mean_vol[z]
+            oz = outer_vol[z]
+            active_z = pz >= 0.15
+            if int(active_z.sum()) >= 16:
+                ep_z = float(np.mean(epistemic_mi_vol[z][active_z]))
+                al_z = float(np.mean(aleatoric_vol[z][active_z]))
+            else:
+                ep_z = float(np.mean(epistemic_mi_vol[z]))
+                al_z = float(np.mean(aleatoric_vol[z]))
+            tot_m = float(np.sum(pz))
+            fnr_z = float(np.clip(np.sum(pz * (1 - oz)) / tot_m, 0.0, 1.0)) if tot_m > 1e-8 else 0.0
+            core_px = int(cz.sum())
+            mean_px = int(mz.sum())
+            outer_px = int(oz.sum())
+            max_p = float(pz.max())
+            slice_stats.append({
+                "z": z,
+                "filename": filenames[z] if filenames and z < len(filenames) else f"slice_{z+1}",
+                "has_tumor": bool(mean_px >= 12 and max_p >= 0.50),
+                "max_prob": round(max_p * 100.0, 2),
+                "area_core_px": core_px,
+                "area_mean_px": mean_px,
+                "area_outer_px": outer_px,
+                "margin_band_px": int(np.logical_and(oz == 1, cz == 0).sum()),
+                "epistemic": round(ep_z * 100.0, 2),
+                "aleatoric": round(al_z * 100.0, 2),
+                "estimated_fnr": round(fnr_z, 5),
+            })
+
+        # Volume-level uncertainty aggregation over active candidate lesion region
+        active_3d = mean_prob_vol >= 0.15
+        if int(active_3d.sum()) >= 32:
+            aleatoric_scalar = float(np.mean(aleatoric_vol[active_3d]))
+            epistemic_scalar = float(np.mean(epistemic_mi_vol[active_3d]))
+            total_entropy_scalar = float(np.mean(pred_entropy_vol[active_3d]))
+        else:
+            aleatoric_scalar = float(np.mean(aleatoric_vol))
+            epistemic_scalar = float(np.mean(epistemic_mi_vol))
+            total_entropy_scalar = float(np.mean(pred_entropy_vol))
+
+        # Volume-level estimated FNR from unmasked probability mass
+        total_prob_mass = float(np.sum(mean_prob_vol))
+        if total_prob_mass > 1e-8:
+            vol_est_fnr = float(np.clip(np.sum(mean_prob_vol * (1 - outer_vol)) / total_prob_mass, 0.0, 1.0))
+        else:
+            vol_est_fnr = 0.0
+
+        peak_z = int(pinpoint["peak_slice_index"])
+        peak_prob = float(np.max(mean_prob_vol))
+        if pinpoint["has_tumor"]:
+            mean_conf = float(np.mean(mean_prob_vol[mean_vol == 1]))
+        else:
+            mean_conf = float(1.0 - np.mean(mean_prob_vol))
+
+        ep_threshold = float(
+            cal_params.get("abstention_mi_threshold", self.abstention_epistemic_threshold)
+        )
+        abstain = bool(epistemic_scalar >= ep_threshold)
+        abstention_reason: Optional[str] = None
+        if abstain:
+            abstention_reason = (
+                f"High volume-level epistemic Mutual Information ({epistemic_scalar * 100:.2f}% >= "
+                f"{ep_threshold * 100:.2f}% threshold). Escalated to Radiologist Review Queue."
+            )
+
+        # 8. Volume-level UP-Radiomics on the peak lesion slice (3-zone + morphological masks)
+        peak_gray_f = volume_gray[peak_z].astype(np.float32) / 255.0
+        perturbed_masks = generate_perturbed_masks(core_vol[peak_z], mean_vol[peak_z], outer_vol[peak_z])
+        up_rad = up_radiomics(perturbed_masks, peak_gray_f, cv_threshold=10.0)
+
+        # 9. Peak slice preview PNGs (supports instant PDF export + Axial Stack initial view)
+        peak_overlay_b64 = render_three_zone_overlay_png_b64(
+            core_vol[peak_z], mean_vol[peak_z], outer_vol[peak_z]
+        )
+        if volume_rgb is not None:
+            peak_base_b64 = self._encode_rgb_png_b64(volume_rgb[peak_z])
+        else:
+            peak_rgb = np.stack([volume_gray[peak_z]] * 3, axis=-1)
+            peak_base_b64 = self._encode_rgb_png_b64(peak_rgb)
+
+        # 10. Compact gzip-encoded 3D volume stack for 60fps MPR & 3D rotation in browser
+        volume_payload = encode_compact_volume(
+            gray_vol=volume_gray,
+            core_vol=core_vol,
+            mean_vol=mean_vol,
+            outer_vol=outer_vol,
+            max_xy=256,
+        )
+
+        # Also extract peak slice bounding boxes for compatibility with existing PDF/VQA
+        peak_boxes, peak_heatmap = self._extract_visualizations(
+            mean_vol[peak_z], epistemic_mi_vol[peak_z], mean_conf, h, w
+        )
+        scalar_conformal = conformal_predictor.predict(peak_prob)
+
+        inference_time_ms = int((time.time() - start_time) * 1000)
+        model_file = os.path.basename(model_path)
+
+        return {
+            "prediction": {
+                "has_tumor": bool(pinpoint["has_tumor"]),
+                "tumor_probability": round(peak_prob * 100.0, 2),
+                "confidence_score": round(mean_conf * 100.0, 2),
+            },
+            "uncertainty": {
+                "aleatoric": round(aleatoric_scalar * 100.0, 2),
+                "epistemic": round(epistemic_scalar * 100.0, 2),
+                "total": round(total_entropy_scalar * 100.0, 2),
+                "aleatoric_entropy": round(aleatoric_scalar, 5),
+                "epistemic_mi": round(epistemic_scalar, 5),
+                "predictive_entropy": round(total_entropy_scalar, 5),
+                "is_high_uncertainty": abstain,
+                "abstain": abstain,
+                "abstention_reason": abstention_reason,
+                "epistemic_threshold_percent": round(ep_threshold * 100.0, 2),
+                "method": "Batched 2.5D TTA + Perturbation (BALD Mutual Information)",
+            },
+            "conformal": {
+                "lower_bound": scalar_conformal["lower_bound"],
+                "upper_bound": scalar_conformal["upper_bound"],
+                "coverage": round(1.0 - float(alpha), 4),
+                "alpha": float(alpha),
+                "lambda_hat": round(lambda_hat, 6),
+                "calibrated": crc_calibrated,
+                "thresholds": {
+                    "core": round(tau_core, 4),
+                    "mean": round(tau_mean, 4),
+                    "outer": round(tau_outer, 4),
+                },
+                "zone_areas_px": {
+                    "core": int(core_vol[peak_z].sum()),
+                    "mean": int(mean_vol[peak_z].sum()),
+                    "outer": int(outer_vol[peak_z].sum()),
+                    "margin_band": int(np.logical_and(outer_vol[peak_z] == 1, core_vol[peak_z] == 0).sum()),
+                    "total_px": int(h * w),
+                },
+                "estimated_fnr": round(vol_est_fnr, 6),
+                "prediction_set": scalar_conformal["prediction_set"],
+                "overlay_png_base64": peak_overlay_b64,
+            },
+            "visualizations": {
+                "bounding_boxes": peak_boxes,
+                "heatmap_data": peak_heatmap,
+                "overlay_png_base64": peak_overlay_b64,
+                "base_image_png": peak_base_b64,
+            },
+            "metadata": {
+                "model_used": f"{self.model_name} [{model_file}]",
+                "model_file": model_file,
+                "inference_time_ms": inference_time_ms,
+                "calibrated": crc_calibrated,
+                "organ": organ_key,
+                "context_mode": context_mode,
+                "is_multimodal_3ch": is_multimodal,
+                "tta_passes": len(pass_probs),
+                "num_slices": int(Z),
+                "sort_source": sort_source,
+                "skipped_masks_count": len(skipped_masks or []),
+                "research_only": True,
+            },
+            "tumor_pinpoint": pinpoint,
+            "slice_stats": slice_stats,
+            "volume": volume_payload,
+            "up_radiomics": up_rad,
+        }
 
 
 inference_model = InferenceModelONNX()

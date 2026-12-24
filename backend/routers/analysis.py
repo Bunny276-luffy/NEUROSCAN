@@ -21,6 +21,7 @@ from services.progression import progression_analyzer
 from services.registration import image_registration
 from services.report_generator import report_generator
 from services.upload_validator import validate_upload
+from services.volume_assembly import assemble_volume_from_uploads
 
 router = APIRouter()
 
@@ -227,6 +228,148 @@ async def analyze_scan(
                     else "Normal calibrated inference completed."
                 )
             ),
+        },
+    }
+
+
+@router.post("/analyze-volume")
+async def analyze_volume(
+    files: List[UploadFile] = File(...),
+    auto_calibrate: bool = Form(False),
+    organ: str = Form("BRAIN"),
+    alpha: float = Form(0.10),
+) -> Dict[str, Any]:
+    """
+    Bulk multi-slice volumetric analysis endpoint:
+    1. Accepts 1..N uploaded slices (DICOM, TIFF, PNG, JPEG — e.g. whole patient folder)
+    2. Auto-skips ground-truth *_mask files and non-scan sidecars
+    3. Auto-sorts into anatomical Z-order (DICOM SliceLocation/InstanceNumber -> numeric index)
+    4. Checks OOD integrity across sampled slices
+    5. Runs strict organ-routed batched 2.5D ONNX inference + 3-Zone CRC across full stack
+    6. Returns compact gzip-encoded 3D volume + 3D Tumor Pinpoint summary + per-slice stats
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="No scan files provided.")
+
+    # Verify organ availability early (zero silent fallback)
+    organ_key = organ.upper().strip()
+    try:
+        organ_router.get_model_path(organ_key)
+    except OrganNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    file_tuples: List[tuple[str, bytes]] = []
+    for f in files:
+        data = await f.read()
+        file_tuples.append((f.filename or "slice.png", data))
+
+    from models.organ_registry import ORGAN_RESOLUTIONS
+    target_res = ORGAN_RESOLUTIONS.get(organ_key, (256, 256))
+
+    try:
+        assembled = assemble_volume_from_uploads(file_tuples, resolution=target_res)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    volume_gray = assembled["volume_gray"]
+    volume_rgb = assembled["volume_rgb"]
+    filenames = assembled["filenames"]
+    Z = int(volume_gray.shape[0])
+
+    # OOD gate across up to 5 evenly spaced slices (reject only if all sampled slices are OOD)
+    sample_indices = sorted({int(round(i)) for i in [0, Z * 0.25, Z * 0.5, Z * 0.75, Z - 1]})
+    ood_hits = []
+    for idx in sample_indices:
+        # Convert RGB back to BGR for OpenCV OOD chromaticity check
+        import cv2 as _cv2
+        bgr = _cv2.cvtColor(volume_rgb[idx], _cv2.COLOR_RGB2BGR)
+        ood_res = check_ood(bgr)
+        if ood_res["is_ood"]:
+            ood_hits.append(ood_res)
+
+    if len(ood_hits) == len(sample_indices):
+        first_reason = ood_hits[0]["reason"] or "All sampled slices failed OOD gate."
+        queue_id = enqueue_review({
+            "filename": f"{filenames[0]} (+{max(0, Z - 1)} slices)",
+            "organ": organ_key,
+            "reason": f"OOD_VOLUME_REJECTED: {first_reason}",
+            "ood_metrics": ood_hits[0]["metrics"],
+        })
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "OOD_NON_SCAN_REJECTED",
+                "message": first_reason,
+                "metrics": ood_hits[0]["metrics"],
+                "review_queue_id": queue_id,
+            },
+        )
+
+    alpha_clamped = max(0.01, min(0.50, float(alpha)))
+
+    try:
+        results = inference_model.analyze_volume(
+            volume_gray=volume_gray,
+            volume_rgb=volume_rgb,
+            filenames=filenames,
+            voxel_spacing=assembled["voxel_spacing"],
+            sort_source=assembled["sort_source"],
+            skipped_masks=assembled["skipped_masks"],
+            organ=organ_key,
+            alpha=alpha_clamped,
+            batch_size=8,
+        )
+    except OrganNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    up_rad = results.pop(
+        "up_radiomics",
+        {"features": {}, "feature_list": [], "retained_features": [], "filtered_features": [], "retention_percent": 0.0},
+    )
+
+    review_queue_id: Optional[int] = None
+    if results["uncertainty"]["abstain"]:
+        review_queue_id = enqueue_review({
+            "filename": f"{filenames[0]}..{filenames[-1]} ({Z} slices)",
+            "organ": organ_key,
+            "reason": results["uncertainty"]["abstention_reason"],
+            "tumor_probability": results["prediction"]["tumor_probability"],
+            "epistemic_percent": results["uncertainty"]["epistemic"],
+            "aleatoric_percent": results["uncertainty"]["aleatoric"],
+            "context_mode": results["metadata"]["context_mode"],
+            "crc_lambda_hat": results["conformal"]["lambda_hat"],
+            "crc_estimated_fnr": results["conformal"]["estimated_fnr"],
+        })
+        results["uncertainty"]["review_queue_id"] = review_queue_id
+
+    results["metadata"].update(assembled["dicom_metadata"])
+    results["metadata"]["organ_label"] = organ_router.get_display_name(organ_key)
+    results["metadata"]["calibrated"] = bool(results["metadata"].get("calibrated") or auto_calibrate)
+
+    processing_status: List[str] = [
+        f"Assembled {Z} sorted slices (order: {assembled['sort_source']})",
+        f"Auto-skipped {len(assembled['skipped_masks'])} mask file(s) and {len(assembled['skipped_other'])} sidecar(s)",
+        f"Batched {results['metadata']['context_mode']} ONNX inference + 3-Zone CRC completed",
+    ]
+
+    return {
+        "status": "success",
+        "preprocessing": processing_status,
+        "results": results,
+        "radiomics": up_rad["feature_list"],
+        "up_radiomics": up_rad,
+        "review_queue_id": review_queue_id,
+        "stack_info": {
+            "num_slices": Z,
+            "sort_source": assembled["sort_source"],
+            "skipped_masks": assembled["skipped_masks"],
+            "skipped_masks_count": len(assembled["skipped_masks"]),
+            "skipped_other_count": len(assembled["skipped_other"]),
+            "first_slice": filenames[0],
+            "last_slice": filenames[-1],
+            "voxel_spacing": assembled["voxel_spacing"],
         },
     }
 

@@ -1,10 +1,19 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { FileDown, AlertCircle } from 'lucide-react';
+import { FileDown, AlertCircle, Crosshair } from 'lucide-react';
 import { PacsViewport, HeatmapPoint } from '../components/PacsViewport';
+import { MprQuadViewport } from '../components/MprQuadViewport';
+import {
+  decodeVolumePayload,
+  type DecodedVolume,
+  type SliceStat,
+  type StackInfo,
+  type TumorPinpoint,
+  type VolumePayload,
+} from '../components/volumeUtils';
 import { ClinicalQADrawer, VQAScanContext } from '../components/ClinicalQADrawer';
 import { ReviewQueuePanel } from '../components/ReviewQueuePanel';
 import { TemporalComparisonPanel } from '../components/TemporalComparisonPanel';
@@ -81,7 +90,13 @@ interface AnalysisResults {
     organ_label: string;
     context_mode?: string;
     tta_passes?: number;
+    num_slices?: number;
+    sort_source?: string;
+    skipped_masks_count?: number;
   };
+  tumor_pinpoint?: TumorPinpoint;
+  slice_stats?: SliceStat[];
+  volume?: VolumePayload;
 }
 
 interface UPRadiomicsPayload {
@@ -96,6 +111,7 @@ interface AnalyzeApiResponse {
   radiomics: RadiomicsFeature[];
   up_radiomics?: UPRadiomicsPayload;
   review_queue_id?: number | null;
+  stack_info?: StackInfo;
 }
 
 const ORGAN_SHORT_LABELS: Record<OrganKey, string> = {
@@ -116,6 +132,7 @@ export default function WorkstationPage() {
   });
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [processingLabel, setProcessingLabel] = useState<string | undefined>(undefined);
   const [scanUrl, setScanUrl] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileSize, setFileSize] = useState<number | null>(null);
@@ -124,6 +141,14 @@ export default function WorkstationPage() {
   const [radiomics, setRadiomics] = useState<RadiomicsFeature[]>([]);
   const [upRadiomics, setUpRadiomics] = useState<UPRadiomicsPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  // Volumetric 3D stack state (populated when bulk multi-slice upload runs)
+  const [decodedVolume, setDecodedVolume] = useState<DecodedVolume | null>(null);
+  const [pinpoint, setPinpoint] = useState<TumorPinpoint | null>(null);
+  const [sliceStats, setSliceStats] = useState<SliceStat[]>([]);
+  const [stackInfo, setStackInfo] = useState<StackInfo | null>(null);
+  const [, setActiveSliceIdx] = useState<number>(0);
+  const replaceMultiInputRef = useRef<HTMLInputElement>(null);
 
   const [hideUnstable, setHideUnstable] = useState(false);
   const [queueRefresh, setQueueRefresh] = useState(0);
@@ -163,14 +188,23 @@ export default function WorkstationPage() {
       });
   }, [queueRefresh]);
 
+  const handleSliceIndexChange = useCallback((z: number) => {
+    setActiveSliceIdx(z);
+  }, []);
+
   const handleFileSelected = async (file: File) => {
     setScanUrl(URL.createObjectURL(file));
     setFileName(file.name);
     setFileSize(file.size);
     setIsProcessing(true);
+    setProcessingLabel('Running 4-way TTA + Conformal Risk Control…');
     setResults(null);
     setRadiomics([]);
     setUpRadiomics(null);
+    setDecodedVolume(null);
+    setPinpoint(null);
+    setSliceStats([]);
+    setStackInfo(null);
     setErrorBanner(null);
 
     const fd = new FormData();
@@ -203,13 +237,84 @@ export default function WorkstationPage() {
     }
   };
 
+  const handleFilesSelected = async (files: File[]) => {
+    if (files.length === 0) return;
+    if (files.length === 1) {
+      await handleFileSelected(files[0]);
+      return;
+    }
+
+    setIsProcessing(true);
+    setProcessingLabel(`Assembling ${files.length} files → Z-order 2.5D volume inference…`);
+    setResults(null);
+    setRadiomics([]);
+    setUpRadiomics(null);
+    setDecodedVolume(null);
+    setPinpoint(null);
+    setSliceStats([]);
+    setStackInfo(null);
+    setFileName(`${files.length} files (bulk stack)`);
+    setFileSize(files.reduce((sum, f) => sum + f.size, 0));
+    setErrorBanner(null);
+
+    const fd = new FormData();
+    for (const f of files) {
+      // Send clean filename (webkitRelativePath if folder upload, else name)
+      fd.append('files', f, f.webkitRelativePath || f.name);
+    }
+    fd.append('auto_calibrate', 'false');
+    fd.append('organ', selectedOrgan);
+    fd.append('alpha', '0.10');
+
+    try {
+      const res = await axios.post<AnalyzeApiResponse>(`${API_BASE}/analyze-volume`, fd);
+      const r = res.data.results;
+      setResults(r);
+      setRadiomics(res.data.radiomics ?? []);
+      setUpRadiomics(res.data.up_radiomics ?? null);
+      setPinpoint(r.tumor_pinpoint ?? null);
+      setSliceStats(r.slice_stats ?? []);
+      setStackInfo(res.data.stack_info ?? null);
+      if (r.volume && r.tumor_pinpoint) {
+        const decoded = await decodeVolumePayload(r.volume, r.tumor_pinpoint.voxel_spacing);
+        setDecodedVolume(decoded);
+        setActiveSliceIdx(r.tumor_pinpoint.peak_slice_index);
+      }
+      if (res.data.review_queue_id) setQueueRefresh((n) => n + 1);
+      const sCount = res.data.stack_info?.num_slices ?? r.metadata.num_slices ?? files.length;
+      const skipped = res.data.stack_info?.skipped_masks_count ?? 0;
+      toast.success(
+        `3D volume ready: ${sCount} sorted slices${skipped > 0 ? ` (${skipped} masks skipped)` : ''}`
+      );
+    } catch (error) {
+      let msg = 'Bulk volume analysis failed. Verify FastAPI backend on port 8000.';
+      if (axios.isAxiosError(error) && error.response?.data) {
+        const detail = error.response.data.detail;
+        if (typeof detail === 'string') {
+          msg = detail;
+        } else if (detail && typeof detail === 'object' && 'message' in detail) {
+          msg = String((detail as { message: unknown }).message);
+          setQueueRefresh((n) => n + 1);
+        }
+      }
+      setErrorBanner(msg);
+      toast.error(msg);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   const handleExportPdf = async () => {
     if (!results) return;
     try {
+      // Omit large compressed volume/slice arrays from PDF payload
+      const { volume: _vol, slice_stats: _stats, ...compactResults } = results;
+      void _vol;
+      void _stats;
       const fd = new FormData();
       fd.append(
         'results_json',
-        JSON.stringify({ results, radiomics, up_radiomics: upRadiomics ?? {} })
+        JSON.stringify({ results: compactResults, radiomics, up_radiomics: upRadiomics ?? {} })
       );
       const res = await axios.post(`${API_BASE}/report`, fd, { responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data]));
@@ -340,29 +445,159 @@ export default function WorkstationPage() {
 
         {activeTab === 'analysis' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+            {/* Shared hidden file picker for replacing multi-slice volume from Quad View */}
+            <input
+              ref={replaceMultiInputRef}
+              type="file"
+              multiple
+              accept="image/*,.dcm,.dicom,.tif,.tiff"
+              className="hidden"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files || []);
+                if (picked.length > 0) void handleFilesSelected(picked);
+                e.target.value = '';
+              }}
+            />
+
             {/* Left / Center Viewport — 60% width (7 of 12 cols) */}
             <div className="lg:col-span-7">
-              <PacsViewport
-                originalImageSrc={scanUrl}
-                baseImagePng={results?.visualizations.base_image_png ?? null}
-                fileName={fileName}
-                fileSizeBytes={fileSize}
-                overlayPngBase64={
-                  results?.conformal.overlay_png_base64 ?? results?.visualizations.overlay_png_base64 ?? null
-                }
-                heatmapData={results?.visualizations.heatmap_data ?? []}
-                boundingBoxes={results?.visualizations.bounding_boxes ?? []}
-                isProcessing={isProcessing}
-                modelFile={results?.metadata.model_file}
-                contextMode={results?.metadata.context_mode}
-                ttaPasses={results?.metadata.tta_passes}
-                inferenceMs={results?.metadata.inference_time_ms}
-                onFileSelected={handleFileSelected}
-              />
+              {decodedVolume && !isProcessing ? (
+                <MprQuadViewport
+                  key={`${decodedVolume.Z}-${pinpoint?.peak_slice_index ?? 0}-${stackInfo?.first_slice ?? ''}-${results?.metadata.inference_time_ms ?? 0}`}
+                  volume={decodedVolume}
+                  pinpoint={pinpoint}
+                  sliceStats={sliceStats}
+                  stackInfo={stackInfo}
+                  modelFile={results?.metadata.model_file}
+                  contextMode={results?.metadata.context_mode}
+                  ttaPasses={results?.metadata.tta_passes}
+                  inferenceMs={results?.metadata.inference_time_ms}
+                  onReplaceFiles={(files) => void handleFilesSelected(files)}
+                  onSliceIndexChange={handleSliceIndexChange}
+                  inputRef={replaceMultiInputRef}
+                />
+              ) : (
+                <PacsViewport
+                  originalImageSrc={scanUrl}
+                  baseImagePng={results?.visualizations.base_image_png ?? null}
+                  fileName={fileName}
+                  fileSizeBytes={fileSize}
+                  overlayPngBase64={
+                    results?.conformal.overlay_png_base64 ?? results?.visualizations.overlay_png_base64 ?? null
+                  }
+                  heatmapData={results?.visualizations.heatmap_data ?? []}
+                  boundingBoxes={results?.visualizations.bounding_boxes ?? []}
+                  isProcessing={isProcessing}
+                  processingLabel={processingLabel}
+                  modelFile={results?.metadata.model_file}
+                  contextMode={results?.metadata.context_mode}
+                  ttaPasses={results?.metadata.tta_passes}
+                  inferenceMs={results?.metadata.inference_time_ms}
+                  onFileSelected={handleFileSelected}
+                  onFilesSelected={(files) => void handleFilesSelected(files)}
+                />
+              )}
             </div>
 
             {/* Right Clinical Inspector — 40% width (5 of 12 cols) */}
             <aside className="lg:col-span-5 flex flex-col gap-3">
+              {/* 0. 3D Tumor Pinpoint Summary (shown when volumetric stack is loaded) */}
+              {pinpoint && decodedVolume && (
+                <section className="bg-[#12161F] border border-[#1E2633] rounded-md overflow-hidden">
+                  <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[#1E2633]">
+                    <div className="flex items-center gap-2">
+                      <Crosshair size={12} className="text-sky-400" />
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-[#CBD5E1]">
+                        3D Tumor Pinpoint
+                      </h2>
+                    </div>
+                    <span className="text-[10px] font-mono tabular-nums text-[#94A3B8]">
+                      {decodedVolume.Z} slices
+                      {stackInfo && stackInfo.skipped_masks_count > 0
+                        ? ` · ${stackInfo.skipped_masks_count} masks skipped`
+                        : ''}
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-[#1E2633]">
+                    <div className="grid grid-cols-2 divide-x divide-[#1E2633]">
+                      <div className="px-3.5 py-2">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          Anatomical Region
+                        </span>
+                        <span className="text-xs font-semibold text-[#F1F5F9]">
+                          {pinpoint.anatomical_region}
+                        </span>
+                      </div>
+                      <div className="px-3.5 py-2">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          3D Centroid (x, y, z)
+                        </span>
+                        <span className="text-xs font-semibold font-mono tabular-nums text-sky-300">
+                          ({pinpoint.centroid.x.toFixed(1)}, {pinpoint.centroid.y.toFixed(1)},{' '}
+                          {pinpoint.centroid.z.toFixed(1)})
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 divide-x divide-[#1E2633]">
+                      <div className="px-3.5 py-2">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          Peak Slice / Range
+                        </span>
+                        <span className="text-xs font-semibold font-mono tabular-nums text-[#E2E8F0]">
+                          #{pinpoint.peak_slice_1based}{' '}
+                          <span className="text-[#64748B] font-normal">
+                            (#{pinpoint.affected_slice_range_1based[0]}–#{pinpoint.affected_slice_range_1based[1]})
+                          </span>
+                        </span>
+                      </div>
+                      <div className="px-3.5 py-2">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          Est. Volume (Mean)
+                        </span>
+                        <span className="text-xs font-semibold font-mono tabular-nums text-amber-300">
+                          {pinpoint.volume_cm3.mean.toFixed(2)} cm³
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 divide-x divide-[#1E2633] bg-[#0E121A] text-[11px] font-mono tabular-nums">
+                      <div className="px-3 py-1.5">
+                        <span className="block text-[9px] text-[#94A3B8]">CORE VOL</span>
+                        <span className="text-[#EF4444] font-semibold">
+                          {pinpoint.volume_cm3.core.toFixed(2)} cm³
+                        </span>
+                      </div>
+                      <div className="px-3 py-1.5">
+                        <span className="block text-[9px] text-[#94A3B8]">MEAN VOL</span>
+                        <span className="text-[#F59E0B] font-semibold">
+                          {pinpoint.volume_cm3.mean.toFixed(2)} cm³
+                        </span>
+                      </div>
+                      <div className="px-3 py-1.5">
+                        <span className="block text-[9px] text-[#94A3B8]">90% SAFETY</span>
+                        <span className="text-[#10B981] font-semibold">
+                          {pinpoint.volume_cm3.outer_safety.toFixed(2)} cm³
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="px-3.5 py-1.5 flex items-center justify-between text-[10px] font-mono text-[#64748B] tabular-nums">
+                      <span>
+                        Spacing: {pinpoint.voxel_spacing.x_mm}×{pinpoint.voxel_spacing.y_mm}×
+                        {pinpoint.voxel_spacing.z_mm} mm
+                      </span>
+                      <span>
+                        {pinpoint.voxel_spacing.source === 'dicom_metadata'
+                          ? 'DICOM calibrated'
+                          : '1×1×3 mm calibration'}
+                      </span>
+                    </div>
+                  </div>
+                </section>
+              )}
+
               {/* 1. Conformal Risk & Uncertainty Summary */}
               <section className="bg-[#12161F] border border-[#1E2633] rounded-md overflow-hidden">
                 <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[#1E2633]">
