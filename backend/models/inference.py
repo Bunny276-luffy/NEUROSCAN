@@ -15,6 +15,7 @@ Implements:
 from __future__ import annotations
 
 import base64
+import gc
 import io
 import os
 import time
@@ -114,51 +115,65 @@ class InferenceModelONNX:
             next_slice_data=next_slice_data,
         )
 
-        # 3. 4-way TTA x 2 perturbations = 8 aligned passes
-        tta_modes = [
-            (False, False),  # identity
-            (True, False),   # horizontal flip
-            (False, True),   # vertical flip
-            (True, True),    # hflip + vflip
-        ]
-        # Fixed subtle noise perturbation scale for aleatoric/data-jitter sensitivity
+        # 3. Memory-efficient streaming 4-way TTA + perturbation passes
+        #    Defaults to 4 passes (one per flip orientation, alternating clean/perturbed)
+        #    for low-latency CPU containers; set INFERENCE_TTA_PASSES=8 for 2x per view.
+        tta_env = os.environ.get("INFERENCE_TTA_PASSES", "").strip()
+        num_passes = 8 if tta_env == "8" else 4
+        if num_passes == 8:
+            tta_specs = [
+                (False, False, False),
+                (False, False, True),
+                (True, False, False),
+                (True, False, True),
+                (False, True, False),
+                (False, True, True),
+                (True, True, False),
+                (True, True, True),
+            ]
+        else:
+            tta_specs = [
+                (False, False, False),  # identity (clean)
+                (True, False, True),    # hflip (perturbed)
+                (False, True, False),   # vflip (clean)
+                (True, True, True),     # hflip + vflip (perturbed)
+            ]
+
         rng = np.random.default_rng(42)
-        prob_maps: List[np.ndarray] = []
+        sum_prob = np.zeros((h, w), dtype=np.float32)
+        sum_entropy = np.zeros((h, w), dtype=np.float32)
 
-        for hflip, vflip in tta_modes:
-            x = input_tensor.copy()
+        for hflip, vflip, perturb in tta_specs:
+            x = input_tensor
             if hflip:
-                x = np.flip(x, axis=3).copy()
+                x = np.flip(x, axis=3)
             if vflip:
-                x = np.flip(x, axis=2).copy()
+                x = np.flip(x, axis=2)
+            if perturb:
+                jitter = rng.standard_normal(x.shape, dtype=np.float32) * np.float32(0.03)
+                scale = np.float32(rng.uniform(0.97, 1.03))
+                x = np.ascontiguousarray(x * scale + jitter, dtype=np.float32)
+            else:
+                x = np.ascontiguousarray(x, dtype=np.float32)
 
-            # Pass A: clean TTA view
-            logits_a = session.run(None, {input_name: x})[0][0, 0]
-            # Pass B: mild radiometric/spatial perturbation (noise + gain jitter)
-            jitter = rng.normal(0.0, 0.03, x.shape).astype(np.float32)
-            scale = float(rng.uniform(0.97, 1.03))
-            x_pert = (x * scale + jitter).astype(np.float32)
-            logits_b = session.run(None, {input_name: x_pert})[0][0, 0]
+            logits = session.run(None, {input_name: x})[0][0, 0]
+            p = _sigmoid(logits.astype(np.float32))
+            if vflip:
+                p = np.flip(p, axis=0)
+            if hflip:
+                p = np.flip(p, axis=1)
+            if p.shape != (h, w):
+                p = cv2.resize(p, (w, h), interpolation=cv2.INTER_LINEAR)
+            sum_prob += p
+            sum_entropy += _binary_entropy(p)
 
-            for logits in (logits_a, logits_b):
-                p = _sigmoid(logits.astype(np.float32))
-                # Undo flips strictly to align pixel-for-pixel with original scan
-                if vflip:
-                    p = np.flip(p, axis=0)
-                if hflip:
-                    p = np.flip(p, axis=1)
-                if p.shape != (h, w):
-                    p = cv2.resize(p, (w, h), interpolation=cv2.INTER_LINEAR)
-                prob_maps.append(p)
-
-        stacked = np.stack(prob_maps, axis=0)                  # [8, H, W]
-        mean_prob_map = np.mean(stacked, axis=0).astype(np.float32)
-        variance_map = np.var(stacked, axis=0).astype(np.float32)
+        inv_n = np.float32(1.0 / len(tta_specs))
+        mean_prob_map = (sum_prob * inv_n).astype(np.float32)
 
         # 4. Principled Information-Theoretic Uncertainty Decomposition
         #    Predictive entropy H(E[p]) = Aleatoric E[H(p_t)] + Epistemic MI
         predictive_entropy_map = _binary_entropy(mean_prob_map)
-        aleatoric_map = np.mean(_binary_entropy(stacked), axis=0)
+        aleatoric_map = (sum_entropy * inv_n).astype(np.float32)
         epistemic_mi_map = np.maximum(0.0, predictive_entropy_map - aleatoric_map)
 
         # Focus uncertainty aggregation on active candidate tumor region if present
@@ -279,7 +294,7 @@ class InferenceModelONNX:
                 "calibrated": require_calibration or crc["calibrated"],
                 "organ": organ_key,
                 "context_mode": context_mode,
-                "tta_passes": len(prob_maps),
+                "tta_passes": len(tta_specs),
                 "research_only": True,
             },
             "up_radiomics": up_rad,
@@ -460,7 +475,7 @@ class InferenceModelONNX:
         skipped_masks: Optional[List[str]] = None,
         organ: str = "BRAIN",
         alpha: float = 0.10,
-        batch_size: int = 8,
+        batch_size: int = 4,
     ) -> Dict[str, Any]:
         """
         Run fast batched 2.5D volumetric ONNX inference across a Z-sorted 3D stack (Z, H, W),
@@ -497,7 +512,8 @@ class InferenceModelONNX:
             volume_gray, volume_rgb=volume_rgb, norm_mode=norm_mode
         )
 
-        # 3. Fast batched TTA x perturbation passes (4 passes for balanced speed & BALD MI)
+        # 3. Streaming per-batch TTA x perturbation passes (flat RAM profile for 512 MB containers)
+        effective_batch = max(1, int(os.environ.get("VOLUME_BATCH_SIZE", str(batch_size))))
         tta_specs = [
             (False, False, False),  # clean identity
             (True, False, False),   # clean horizontal flip
@@ -505,45 +521,57 @@ class InferenceModelONNX:
             (True, False, True),    # subtle perturbation hflip
         ]
         rng = np.random.default_rng(42)
-        pass_probs: List[np.ndarray] = []
+        sum_prob = np.zeros((Z, h, w), dtype=np.float32)
+        sum_entropy = np.zeros((Z, h, w), dtype=np.float32)
 
         for hflip, vflip, perturb in tta_specs:
-            x_pass = tensors
-            if hflip:
-                x_pass = np.flip(x_pass, axis=3).copy()
-            if vflip:
-                x_pass = np.flip(x_pass, axis=2).copy()
-            if perturb:
-                jitter = rng.normal(0.0, 0.03, x_pass.shape).astype(np.float32)
-                scale = float(rng.uniform(0.97, 1.03))
-                x_pass = (x_pass * scale + jitter).astype(np.float32)
+            scale = np.float32(rng.uniform(0.97, 1.03)) if perturb else np.float32(1.0)
+            for start_i in range(0, Z, effective_batch):
+                end_i = min(Z, start_i + effective_batch)
+                batch_x = tensors[start_i:end_i]
+                if hflip:
+                    batch_x = np.flip(batch_x, axis=3)
+                if vflip:
+                    batch_x = np.flip(batch_x, axis=2)
+                if perturb:
+                    jitter = rng.standard_normal(batch_x.shape, dtype=np.float32) * np.float32(0.03)
+                    batch_x = np.ascontiguousarray(batch_x * scale + jitter, dtype=np.float32)
+                else:
+                    batch_x = np.ascontiguousarray(batch_x, dtype=np.float32)
 
-            chunks: List[np.ndarray] = []
-            for start_i in range(0, Z, batch_size):
-                batch_x = np.ascontiguousarray(x_pass[start_i : start_i + batch_size])
                 logits = session.run(None, {input_name: batch_x})[0][:, 0]
-                chunks.append(_sigmoid(logits.astype(np.float32)))
-            p_vol = np.concatenate(chunks, axis=0)  # [Z, H', W']
+                p_chunk = _sigmoid(logits.astype(np.float32))
+                if vflip:
+                    p_chunk = np.flip(p_chunk, axis=1)
+                if hflip:
+                    p_chunk = np.flip(p_chunk, axis=2)
+                if p_chunk.shape[1:] != (h, w):
+                    p_chunk = np.stack(
+                        [
+                            cv2.resize(p_chunk[k], (w, h), interpolation=cv2.INTER_LINEAR)
+                            for k in range(p_chunk.shape[0])
+                        ],
+                        axis=0,
+                    ).astype(np.float32)
 
-            if vflip:
-                p_vol = np.flip(p_vol, axis=1)
-            if hflip:
-                p_vol = np.flip(p_vol, axis=2)
-            if p_vol.shape[1:] != (h, w):
-                p_vol = np.stack(
-                    [cv2.resize(p_vol[z], (w, h), interpolation=cv2.INTER_LINEAR) for z in range(Z)],
-                    axis=0,
-                ).astype(np.float32)
-            pass_probs.append(p_vol)
+                sum_prob[start_i:end_i] += p_chunk
+                sum_entropy[start_i:end_i] += _binary_entropy(p_chunk)
 
-        stacked = np.stack(pass_probs, axis=0)  # [4, Z, H, W]
-        raw_mean_prob = np.mean(stacked, axis=0).astype(np.float32)
+        # Free full-volume 3-channel input tensor immediately before post-processing
+        del tensors
+        gc.collect()
+
+        inv_n = np.float32(1.0 / len(tta_specs))
+        raw_mean_prob = (sum_prob * inv_n).astype(np.float32)
+        aleatoric_vol = (sum_entropy * inv_n).astype(np.float32)
+        del sum_prob, sum_entropy
+
         # Apply lightweight [z-1, z, z+1] 2.5D probability consistency across stack
         mean_prob_vol = apply_z_context_smoothing(raw_mean_prob, neighbor_weight=0.10 if Z >= 3 else 0.0)
 
         # 4. Information-theoretic BALD uncertainty decomposition across the volume
         pred_entropy_vol = _binary_entropy(raw_mean_prob)
-        aleatoric_vol = np.mean(_binary_entropy(stacked), axis=0)
+        del raw_mean_prob
         epistemic_mi_vol = np.maximum(0.0, pred_entropy_vol - aleatoric_vol)
 
         # 5. Strictly nested 3-Zone Conformal Risk Control across every slice
@@ -735,7 +763,7 @@ class InferenceModelONNX:
                 "organ": organ_key,
                 "context_mode": context_mode,
                 "is_multimodal_3ch": is_multimodal,
-                "tta_passes": len(pass_probs),
+                "tta_passes": len(tta_specs),
                 "num_slices": int(Z),
                 "sort_source": sort_source,
                 "skipped_masks_count": len(skipped_masks or []),

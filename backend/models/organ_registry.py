@@ -62,10 +62,26 @@ class OrganRouter:
         organ_key = organ.upper().strip()
         path = self._resolve_path(organ_key)
         if organ_key not in self._sessions or self._model_paths.get(organ_key) != path:
+            sess_options = ort.SessionOptions()
+            # Keep thread count low and disable spinning so constrained containers
+            # (e.g. Render Free Tier 0.1 vCPU / 512 MB RAM) do not thrash or OOM.
+            intra_threads = int(os.environ.get("ORT_INTRA_OP_NUM_THREADS", "1"))
+            inter_threads = int(os.environ.get("ORT_INTER_OP_NUM_THREADS", "1"))
+            sess_options.intra_op_num_threads = max(1, intra_threads)
+            sess_options.inter_op_num_threads = max(1, inter_threads)
+            sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            sess_options.enable_cpu_mem_arena = False
+            sess_options.enable_mem_pattern = False
+            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+
             providers = ["CPUExecutionProvider"]
             if "CUDAExecutionProvider" in ort.get_available_providers():
                 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            self._sessions[organ_key] = ort.InferenceSession(path, providers=providers)
+            self._sessions[organ_key] = ort.InferenceSession(
+                path, sess_options=sess_options, providers=providers
+            )
             self._model_paths[organ_key] = path
         return self._sessions[organ_key]
 

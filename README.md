@@ -18,6 +18,18 @@
 
 ---
 
+## Live Cloud Deployment
+
+| Service | Platform | Live URL |
+| :--- | :--- | :--- |
+| **Frontend Workstation** | Vercel (Next.js 16) | [https://ai-health-alpha.vercel.app](https://ai-health-alpha.vercel.app) |
+| **Backend Core API** | Render (FastAPI + ONNX Runtime CPU) | [https://neuroscan-backend-as82.onrender.com](https://neuroscan-backend-as82.onrender.com) |
+| **Interactive API Docs** | Render (Swagger / OpenAPI) | [https://neuroscan-backend-as82.onrender.com/docs](https://neuroscan-backend-as82.onrender.com/docs) |
+
+> **Frontend env config:** Set `NEXT_PUBLIC_API_URL=https://neuroscan-backend-as82.onrender.com/api/v1` in Vercel (trailing slashes are stripped and `/api/v1` is normalized automatically; production builds default to `https://neuroscan-backend-as82.onrender.com/api/v1`).
+
+---
+
 ## Live Dashboard Preview
 
 Real, unedited captures from the live running Next.js + FastAPI + ONNX Runtime stack analyzing an **unseen held-out TCGA-LGG Brain MRI patient** (`TCGA_DU_7298`, slice `11`) and enforcing OOD/organ safety guards:

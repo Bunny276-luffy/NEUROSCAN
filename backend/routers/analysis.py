@@ -4,6 +4,7 @@ Primary Analysis Router — strict organ routing, magic-byte validation, OOD gat
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 from typing import Any, Dict, List, Optional
@@ -166,9 +167,11 @@ async def analyze_scan(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    # Optional self-calibration alignment loop when explicitly requested or high epistemic
+    # Optional self-calibration alignment loop only when explicitly requested
+    # (prevents 2x CPU/RAM spikes on constrained free-tier deployments).
     reanalysis_triggered: bool = False
-    if results["uncertainty"]["epistemic"] > 30.0 and not auto_calibrate:
+    auto_reanalyze_enabled = os.environ.get("ENABLE_AUTO_REANALYSIS", "false").lower() == "true"
+    if results["uncertainty"]["epistemic"] > 30.0 and not auto_calibrate and auto_reanalyze_enabled:
         reanalysis_triggered = True
         registration_status: dict = image_registration.register_to_baseline(contents)
         results = inference_model.analyze_scan(
@@ -270,6 +273,10 @@ async def analyze_volume(
         assembled = assemble_volume_from_uploads(file_tuples, resolution=target_res)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        file_tuples.clear()
+        del file_tuples
+        gc.collect()
 
     volume_gray = assembled["volume_gray"]
     volume_rgb = assembled["volume_rgb"]
@@ -317,7 +324,7 @@ async def analyze_volume(
             skipped_masks=assembled["skipped_masks"],
             organ=organ_key,
             alpha=alpha_clamped,
-            batch_size=8,
+            batch_size=int(os.environ.get("VOLUME_BATCH_SIZE", "4")),
         )
     except OrganNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

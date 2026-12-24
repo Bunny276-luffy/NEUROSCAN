@@ -17,11 +17,7 @@ import {
 import { ClinicalQADrawer, VQAScanContext } from '../components/ClinicalQADrawer';
 import { ReviewQueuePanel } from '../components/ReviewQueuePanel';
 import { TemporalComparisonPanel } from '../components/TemporalComparisonPanel';
-
-const API_BASE = (
-  process.env.NEXT_PUBLIC_API_URL?.trim() ||
-  (process.env.NODE_ENV === 'production' ? '/api/v1' : 'http://localhost:8000/api/v1')
-).replace(/\/+$/, '');
+import { API_BASE } from '../lib/api';
 
 type OrganKey = 'BRAIN' | 'LUNG' | 'LIVER' | 'PROSTATE';
 type ModeTab = 'analysis' | 'temporal' | 'queue';
@@ -223,7 +219,7 @@ export default function WorkstationPage() {
       setUpRadiomics(res.data.up_radiomics ?? null);
       if (res.data.review_queue_id) setQueueRefresh((n) => n + 1);
     } catch (error) {
-      let msg = 'Analysis request failed. Verify the FastAPI backend API is reachable.';
+      let msg = `Analysis request failed (${API_BASE}). Verify the FastAPI backend API is reachable.`;
       if (axios.isAxiosError(error) && error.response?.data) {
         const detail = error.response.data.detail;
         if (typeof detail === 'string') {
@@ -231,7 +227,11 @@ export default function WorkstationPage() {
         } else if (detail && typeof detail === 'object' && 'message' in detail) {
           msg = String((detail as { message: unknown }).message);
           setQueueRefresh((n) => n + 1);
+        } else if (error.response.status) {
+          msg = `Analysis request failed with HTTP ${error.response.status}.`;
         }
+      } else if (axios.isAxiosError(error) && error.message) {
+        msg = `Analysis request failed (${error.message}). Verify the backend is awake at ${API_BASE}.`;
       }
       setErrorBanner(msg);
       toast.error(msg);
@@ -290,7 +290,7 @@ export default function WorkstationPage() {
         `3D volume ready: ${sCount} sorted slices${skipped > 0 ? ` (${skipped} masks skipped)` : ''}`
       );
     } catch (error) {
-      let msg = 'Bulk volume analysis failed. Verify the FastAPI backend API is reachable.';
+      let msg = `Bulk volume analysis failed (${API_BASE}). Verify the FastAPI backend API is reachable.`;
       if (axios.isAxiosError(error) && error.response?.data) {
         const detail = error.response.data.detail;
         if (typeof detail === 'string') {
@@ -298,7 +298,11 @@ export default function WorkstationPage() {
         } else if (detail && typeof detail === 'object' && 'message' in detail) {
           msg = String((detail as { message: unknown }).message);
           setQueueRefresh((n) => n + 1);
+        } else if (error.response.status) {
+          msg = `Bulk volume analysis failed with HTTP ${error.response.status}.`;
         }
+      } else if (axios.isAxiosError(error) && error.message) {
+        msg = `Bulk volume analysis failed (${error.message}). Verify the backend is awake at ${API_BASE}.`;
       }
       setErrorBanner(msg);
       toast.error(msg);
