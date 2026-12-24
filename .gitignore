@@ -7,6 +7,7 @@ __pycache__/
 env/
 venv/
 .venv/
+.venv*
 .venv-cuda/
 pip-log.txt
 pip-delete-this-directory.txt
@@ -28,6 +29,8 @@ build/
 .env
 .env*
 *.env
+!.env.example
+!frontend/.env.example
 
 # DB / uploads / logs
 *.db

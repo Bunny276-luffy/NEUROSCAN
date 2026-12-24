@@ -1,0 +1,16 @@
+# NEUROSCAN Backend — CPU-only Linux Render deployment requirements
+# Intentionally excludes PyTorch / CUDA wheels to fit fast installs and 512 MB RAM.
+
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+python-multipart>=0.0.9
+onnxruntime>=1.19.0
+numpy>=1.26.0,<3.0.0
+scipy>=1.13.0
+opencv-python-headless>=4.10.0
+pillow>=10.0.0
+tifffile>=2024.1.0
+pydicom>=2.4.0
+SimpleITK>=2.4.0
+reportlab>=4.0.0
+pydantic>=2.6.0

@@ -18,7 +18,10 @@ import { ClinicalQADrawer, VQAScanContext } from '../components/ClinicalQADrawer
 import { ReviewQueuePanel } from '../components/ReviewQueuePanel';
 import { TemporalComparisonPanel } from '../components/TemporalComparisonPanel';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1';
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_URL?.trim() ||
+  (process.env.NODE_ENV === 'production' ? '/api/v1' : 'http://localhost:8000/api/v1')
+).replace(/\/+$/, '');
 
 type OrganKey = 'BRAIN' | 'LUNG' | 'LIVER' | 'PROSTATE';
 type ModeTab = 'analysis' | 'temporal' | 'queue';
@@ -220,7 +223,7 @@ export default function WorkstationPage() {
       setUpRadiomics(res.data.up_radiomics ?? null);
       if (res.data.review_queue_id) setQueueRefresh((n) => n + 1);
     } catch (error) {
-      let msg = 'Analysis request failed. Verify FastAPI backend on port 8000.';
+      let msg = 'Analysis request failed. Verify the FastAPI backend API is reachable.';
       if (axios.isAxiosError(error) && error.response?.data) {
         const detail = error.response.data.detail;
         if (typeof detail === 'string') {
@@ -287,7 +290,7 @@ export default function WorkstationPage() {
         `3D volume ready: ${sCount} sorted slices${skipped > 0 ? ` (${skipped} masks skipped)` : ''}`
       );
     } catch (error) {
-      let msg = 'Bulk volume analysis failed. Verify FastAPI backend on port 8000.';
+      let msg = 'Bulk volume analysis failed. Verify the FastAPI backend API is reachable.';
       if (axios.isAxiosError(error) && error.response?.data) {
         const detail = error.response.data.detail;
         if (typeof detail === 'string') {
