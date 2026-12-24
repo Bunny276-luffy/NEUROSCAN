@@ -1,0 +1,91 @@
+{
+  "Dice": 0.6804,
+  "Dice_all_slices": 0.6778,
+  "IoU": 0.591,
+  "HD95": 23.1,
+  "ECE": 0.0039,
+  "ConformalCoverage": 0.9505,
+  "FNR": 0.0495,
+  "alpha": 0.1,
+  "lambda_hat": 0.99914,
+  "tau_outer": 0.00086,
+  "AURC": 0.09953,
+  "AURC_random": 0.32217,
+  "AURC_gain": 0.22264,
+  "risk_at_80_coverage": 0.22131,
+  "UPRadiomics_retention_percent": 60.32,
+  "mean_epistemic_mi": 0.14047,
+  "mean_aleatoric_entropy": 0.1908,
+  "dataset": {
+    "source": "custom:F:\\FIXPROJECT\\NEUROSCAN-main\\data\\mri_dataset\\kaggle_3m",
+    "total_patients": 110,
+    "total_slices": 3929,
+    "tumor_positive_slices": 1373,
+    "split_policy": "strict_patient_level_70_10_10_10_zero_leakage",
+    "test_patients": 11,
+    "test_slices": 488,
+    "test_tumor_positive_slices": 154,
+    "calibration_patients": 11,
+    "calibration_tumor_positive_slices": 141
+  },
+  "model": {
+    "architecture": "UNet25DDropBlock",
+    "init_features": 32,
+    "parameters": 7763041,
+    "loss": "Dice + Focal + Boundary (Sobel)",
+    "epochs": 4,
+    "best_val_pos_dice": 0.6508,
+    "device": "cuda",
+    "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "train_minutes": 0.0,
+    "onnx_path": "backend/models/brain_unet.onnx",
+    "onnx_size_mb": 29.61,
+    "checkpoint_note": "Best checkpoint from epoch 4 (RTX 4060 FP16 AMP); thermal safeguard triggered eval/calibration/export."
+  },
+  "CRC_calibration_bound": 0.0993,
+  "CRC_outer_area_fraction_test": 0.0795,
+  "crc_operating_curve": [
+    {
+      "tau": 0.5,
+      "cal_fnr": 0.4618,
+      "test_fnr": 0.2959,
+      "test_coverage": 0.7041,
+      "area_fraction": 0.0182
+    },
+    {
+      "tau": 0.1,
+      "cal_fnr": 0.4027,
+      "test_fnr": 0.2387,
+      "test_coverage": 0.7613,
+      "area_fraction": 0.0209
+    },
+    {
+      "tau": 0.01,
+      "cal_fnr": 0.3204,
+      "test_fnr": 0.1756,
+      "test_coverage": 0.8244,
+      "area_fraction": 0.0256
+    },
+    {
+      "tau": 0.002,
+      "cal_fnr": 0.2068,
+      "test_fnr": 0.1112,
+      "test_coverage": 0.8888,
+      "area_fraction": 0.036
+    },
+    {
+      "tau": 0.001,
+      "cal_fnr": 0.1232,
+      "test_fnr": 0.063,
+      "test_coverage": 0.937,
+      "area_fraction": 0.0783
+    },
+    {
+      "tau": 0.00086,
+      "cal_fnr": 0.0929,
+      "test_fnr": 0.0495,
+      "test_coverage": 0.9505,
+      "area_fraction": 0.0795
+    }
+  ]
+}

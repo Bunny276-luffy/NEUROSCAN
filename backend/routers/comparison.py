@@ -1,24 +1,23 @@
 """
-Temporal Scan Comparison Router
-Accepts two scan uploads, runs independent inference on each,
-and computes progression metrics including Volume Doubling Time (VDT).
+Temporal Scan Comparison Router.
+Accepts two scan uploads, validates magic bytes, routes strictly by organ,
+runs independent inference on each, and computes progression metrics including VDT.
 """
+from __future__ import annotations
+
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, List, Optional
 
-import numpy as np
-from fastapi import APIRouter, File, Form, UploadFile, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from models.inference import inference_model
+from models.organ_registry import OrganNotFoundError
+from services.upload_validator import validate_upload
 
 router = APIRouter()
 
-
-# ---------------------------------------------------------------------------
-# Pydantic Response Models
-# ---------------------------------------------------------------------------
 
 class HeatmapPoint(BaseModel):
     x: float
@@ -42,19 +41,15 @@ class CompareResponse(BaseModel):
     metrics: ComparisonMetrics
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _estimate_volume(bounding_boxes: List[List[float]]) -> float:
-    """
-    Estimates relative 2-D area (proxy for volume) from bounding boxes.
-    Each box is [x, y, w, h, confidence] in normalised [0..1] coordinates.
-    """
+def _estimate_volume(result: Dict[str, Any]) -> float:
+    """Prefer CRC expected mean mask pixel area; fall back to bounding boxes."""
+    zone_areas = result.get("conformal", {}).get("zone_areas_px", {})
+    if "mean" in zone_areas and "total_px" in zone_areas and zone_areas["total_px"] > 0:
+        return float(zone_areas["mean"]) / float(zone_areas["total_px"])
+    bounding_boxes = result.get("visualizations", {}).get("bounding_boxes", [])
     if not bounding_boxes:
         return 0.0
-    total_area = sum(box[2] * box[3] for box in bounding_boxes)
-    return float(total_area)
+    return float(sum(box[2] * box[3] for box in bounding_boxes))
 
 
 def _compute_vdt(
@@ -63,11 +58,6 @@ def _compute_vdt(
     date_a: Optional[str],
     date_b: Optional[str],
 ) -> tuple[Optional[float], Optional[str]]:
-    """
-    Computes Volume Doubling Time (days) using the Schwartz formula:
-        VDT = T * ln(2) / ln(Vb / Va)
-    Returns (vdt_days, interpretation_string).
-    """
     if not date_a or not date_b:
         return None, None
     if volume_a <= 0 or volume_b <= 0 or volume_b <= volume_a:
@@ -79,9 +69,7 @@ def _compute_vdt(
         T = (t_b - t_a).days
         if T <= 0:
             return None, None
-        vdt = T * math.log(2) / math.log(volume_b / volume_a)
-        vdt = round(vdt, 1)
-
+        vdt = round(T * math.log(2) / math.log(volume_b / volume_a), 1)
         if vdt < 100:
             interp = f"Fast growth — VDT {vdt} days. Urgent clinical review recommended."
         elif vdt < 300:
@@ -90,7 +78,6 @@ def _compute_vdt(
             interp = f"Slow growth — VDT {vdt} days. Routine follow-up sufficient."
         else:
             interp = f"Very slow or indolent — VDT {vdt} days. Low immediate risk."
-
         return vdt, interp
     except ValueError:
         return None, None
@@ -105,51 +92,47 @@ def _severity_label(delta: float) -> str:
     return "critical"
 
 
-# ---------------------------------------------------------------------------
-# Endpoint
-# ---------------------------------------------------------------------------
-
 @router.post("/compare", response_model=CompareResponse)
 async def compare_scans(
     scan_a: UploadFile = File(..., description="Baseline scan"),
     scan_b: UploadFile = File(..., description="Follow-up scan"),
     timestamp_a: str = Form("", description="Baseline date YYYY-MM-DD (optional)"),
     timestamp_b: str = Form("", description="Follow-up date YYYY-MM-DD (optional)"),
+    organ: str = Form("BRAIN", description="Target organ (strict routing)"),
 ) -> CompareResponse:
-    """
-    Runs full MC Dropout inference on both scans independently,
-    then computes temporal progression metrics.
-    """
     bytes_a = await scan_a.read()
     bytes_b = await scan_b.read()
 
     if not bytes_a or not bytes_b:
         raise HTTPException(status_code=400, detail="Both scan files must be non-empty.")
 
-    # Independent inference on each scan
-    result_a = inference_model.analyze_scan(bytes_a, require_calibration=False)
-    result_b = inference_model.analyze_scan(bytes_b, require_calibration=False)
+    try:
+        validate_upload(bytes_a, scan_a.filename or "scan_a.png")
+        validate_upload(bytes_b, scan_b.filename or "scan_b.png")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    # Extract key scalars
+    try:
+        result_a = inference_model.analyze_scan(bytes_a, require_calibration=False, organ=organ)
+        result_b = inference_model.analyze_scan(bytes_b, require_calibration=False, organ=organ)
+    except OrganNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     prob_a = result_a["prediction"]["tumor_probability"]
     prob_b = result_b["prediction"]["tumor_probability"]
-
     unc_a = result_a["uncertainty"]["total"]
     unc_b = result_b["uncertainty"]["total"]
-
-    vol_a = _estimate_volume(result_a["visualizations"]["bounding_boxes"])
-    vol_b = _estimate_volume(result_b["visualizations"]["bounding_boxes"])
+    vol_a = _estimate_volume(result_a)
+    vol_b = _estimate_volume(result_b)
 
     probability_delta = round(prob_b - prob_a, 2)
-    volume_delta_percent = (
-        round(((vol_b - vol_a) / vol_a) * 100, 2) if vol_a > 0 else 0.0
-    )
+    volume_delta_percent = round(((vol_b - vol_a) / vol_a) * 100, 2) if vol_a > 0 else 0.0
     uncertainty_delta = round(unc_b - unc_a, 2)
 
     vdt_days, vdt_interpretation = _compute_vdt(
-        vol_a, vol_b,
-        timestamp_a or None,
-        timestamp_b or None,
+        vol_a, vol_b, timestamp_a or None, timestamp_b or None
     )
 
     metrics = ComparisonMetrics(
@@ -168,6 +151,8 @@ async def compare_scans(
             "uncertainty": result_a["uncertainty"],
             "heatmap_data": result_a["visualizations"]["heatmap_data"],
             "bounding_boxes": result_a["visualizations"]["bounding_boxes"],
+            "overlay_png_base64": result_a["conformal"]["overlay_png_base64"],
+            "base_image_png": result_a["visualizations"]["base_image_png"],
             "estimated_volume": round(vol_a, 5),
         },
         scan_b={
@@ -175,6 +160,8 @@ async def compare_scans(
             "uncertainty": result_b["uncertainty"],
             "heatmap_data": result_b["visualizations"]["heatmap_data"],
             "bounding_boxes": result_b["visualizations"]["bounding_boxes"],
+            "overlay_png_base64": result_b["visualizations"]["overlay_png_base64"],
+            "base_image_png": result_b["visualizations"]["base_image_png"],
             "estimated_volume": round(vol_b, 5),
         },
         metrics=metrics,

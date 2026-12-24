@@ -77,11 +77,11 @@ def decrypt_weights(ciphertext: bytes) -> List[np.ndarray]:
 
 class DiceBCELoss(nn.Module):
     def forward(self, inputs: torch.Tensor, targets: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
-        inputs_sig = torch.sigmoid(inputs).view(-1)
-        targets_flat = targets.view(-1)
-        intersection = (inputs_sig * targets_flat).sum()
-        dice = 1 - (2.0 * intersection + smooth) / (inputs_sig.sum() + targets_flat.sum() + smooth)
-        bce = nn.functional.binary_cross_entropy_with_logits(inputs_sig, targets_flat)
+        probs = torch.sigmoid(inputs).view(-1)
+        targets_flat = targets.view(-1).float()
+        intersection = (probs * targets_flat).sum()
+        dice = 1 - (2.0 * intersection + smooth) / (probs.sum() + targets_flat.sum() + smooth)
+        bce = nn.functional.binary_cross_entropy_with_logits(inputs.view(-1), targets_flat)
         return bce + dice
 
 

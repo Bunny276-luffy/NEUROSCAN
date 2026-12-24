@@ -1,87 +1,73 @@
 @import "tailwindcss";
 
 @theme {
-  --color-primary-50: #eff6ff;
-  --color-primary-100: #dbeafe;
-  --color-primary-200: #bfdbfe;
-  --color-primary-300: #93c5fd;
-  --color-primary-400: #60a5fa;
-  --color-primary-500: #3b82f6;
-  --color-primary-600: #2563eb;
-  --color-primary-700: #1d4ed8;
-  --color-primary-800: #1e40af;
-  --color-primary-900: #1e3a8a;
-  --color-primary-950: #172554;
-
-  --color-danger-500: #ef4444;
-  --color-warning-500: #f59e0b;
-  --color-success-500: #10b981;
+  --color-pacs-bg: #0b0e14;
+  --color-pacs-surface: #12161f;
+  --color-pacs-elevated: #161b26;
+  --color-pacs-viewport: #06080c;
+  --color-pacs-border: #1e2633;
+  --color-pacs-border-strong: #2c3749;
+  --color-pacs-accent: #38bdf8;
+  --color-pacs-text: #e2e8f0;
+  --color-pacs-muted: #94a3b8;
+  --color-pacs-subtle: #64748b;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
 @layer base {
+  html,
   body {
-    @apply bg-slate-950 text-slate-50 antialiased selection:bg-primary-500/30;
+    background-color: #0b0e14;
+    color: #e2e8f0;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    border-color: #1e2633;
   }
 }
 
-@layer components {
-  .panel {
-    @apply bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg relative overflow-hidden;
-  }
-
-  .panel-header {
-    @apply flex items-center gap-2 mb-4 border-b border-slate-800 pb-3;
-  }
-
-  .panel-title {
-    @apply font-semibold text-lg text-slate-100 flex items-center gap-2;
-  }
-
-  .glass {
-    @apply bg-slate-900/60 backdrop-blur-md border border-slate-800/50;
-  }
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-/* Custom Scrollbar for Medical UI */
+/* Restraint-first PACS scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: #0b0e14;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 4px;
+  background: #273142;
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: #364359;
 }
 
-/* Heatmap Dot Animation */
-@keyframes tumorPulse {
-  0% {
-    transform: scale(1);
-    opacity: 0.8;
-  }
-
-  50% {
-    transform: scale(1.5);
-    opacity: 1;
-    box-shadow: 0 0 10px currentColor;
-  }
-
-  100% {
-    transform: scale(1);
-    opacity: 0.8;
-  }
+/* Subtle range slider for overlay opacity */
+input[type="range"].pacs-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 3px;
+  background: #273142;
+  border-radius: 2px;
+  outline: none;
 }
 
-.tumor-dot {
-  position: absolute;
-  border-radius: 50%;
-  animation: tumorPulse infinite alternate ease-in-out;
+input[type="range"].pacs-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  background: #38bdf8;
+  border: 1px solid #0b0e14;
+  cursor: pointer;
 }

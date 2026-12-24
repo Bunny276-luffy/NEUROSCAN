@@ -1,109 +1,99 @@
-"""
-Multi-Organ Model Registry and Router
-Handles ONNX session loading per organ type with organ-specific preprocessing.
-"""
-from enum import Enum
-from typing import Dict, Optional, Tuple
+"""Strict multi-organ registry: zero silent fallback across organs."""
+from __future__ import annotations
+
 import os
-import numpy as np
-import cv2
+from typing import Any, Dict, List
+
 import onnxruntime as ort
 
-
-class OrganType(str, Enum):
-    BRAIN = "BRAIN"
-    LUNG = "LUNG"
-    LIVER = "LIVER"
-    PROSTATE = "PROSTATE"
-
-
-# Organ-specific input resolutions (H, W)
-ORGAN_RESOLUTIONS: Dict[str, Tuple[int, int]] = {
-    OrganType.BRAIN: (256, 256),
-    OrganType.LUNG: (512, 512),
-    OrganType.LIVER: (256, 256),
-    OrganType.PROSTATE: (320, 320),
+ORGAN_RESOLUTIONS: Dict[str, tuple[int, int]] = {
+    "BRAIN": (256, 256),
+    "LUNG": (512, 512),
+    "LIVER": (256, 256),
+    "PROSTATE": (320, 320),
 }
 
-# Organ display names for API/frontend
 ORGAN_DISPLAY_NAMES: Dict[str, str] = {
-    OrganType.BRAIN: "Brain Tumor Detection",
-    OrganType.LUNG: "Lung Nodule Detection",
-    OrganType.LIVER: "Liver Lesion Detection",
-    OrganType.PROSTATE: "Prostate Cancer Detection",
+    "BRAIN": "Brain Tumor Segmentation (MRI)",
+    "LUNG": "Lung Nodule Detection (CT)",
+    "LIVER": "Liver Lesion Mapping (CT)",
+    "PROSTATE": "Prostate Screening (MRI)",
+}
+
+# Candidate model filenames per organ in priority order.
+# Never falls back across organs!
+ORGAN_MODEL_FILES: Dict[str, List[str]] = {
+    "BRAIN": ["brain_unet.onnx", "unet.onnx"],
+    "LUNG": ["lung_unet.onnx", "unet_lung.onnx"],
+    "LIVER": ["liver_unet.onnx", "unet_liver.onnx"],
+    "PROSTATE": ["prostate_unet.onnx", "unet_prostate.onnx"],
 }
 
 
-def _get_model_path(organ: str) -> str:
-    """Resolves .onnx file path for a given organ. Falls back to brain model if organ-specific not found."""
-    models_dir = os.path.join(os.path.dirname(__file__), "..", "models")
-    organ_model_map: Dict[str, str] = {
-        OrganType.BRAIN: "unet.onnx",
-        OrganType.LUNG: "unet_lung.onnx",
-        OrganType.LIVER: "unet_liver.onnx",
-        OrganType.PROSTATE: "unet_prostate.onnx",
-    }
-    filename = organ_model_map.get(organ, "unet.onnx")
-    path = os.path.abspath(os.path.join(models_dir, filename))
-
-    # Fallback: if organ-specific model doesn't exist, use the base brain U-Net
-    if not os.path.exists(path):
-        path = os.path.abspath(os.path.join(models_dir, "unet.onnx"))
-
-    return path
+class OrganNotFoundError(Exception):
+    """Raised when an organ is unsupported or its dedicated ONNX weights are missing."""
 
 
 class OrganRouter:
-    """
-    Manages ONNX inference sessions keyed by organ type.
-    Sessions are loaded lazily on first use and cached in memory.
-    """
+    """Strict ONNX session registry with zero cross-organ fallback."""
 
-    def __init__(self) -> None:
+    def __init__(self, models_dir: str | None = None) -> None:
+        self._models_dir = models_dir or os.path.abspath(os.path.dirname(__file__))
         self._sessions: Dict[str, ort.InferenceSession] = {}
+        self._model_paths: Dict[str, str] = {}
+
+    def _resolve_path(self, organ: str) -> str:
+        organ_key = organ.upper().strip()
+        if organ_key not in ORGAN_MODEL_FILES:
+            raise OrganNotFoundError(
+                f"Unsupported organ '{organ_key}'. Supported: {', '.join(ORGAN_MODEL_FILES)}."
+            )
+        for fname in ORGAN_MODEL_FILES[organ_key]:
+            path = os.path.abspath(os.path.join(self._models_dir, fname))
+            if os.path.exists(path):
+                return path
+        expected = ", ".join(ORGAN_MODEL_FILES[organ_key])
+        raise OrganNotFoundError(
+            f"Dedicated ONNX weights unavailable for organ '{organ_key}' "
+            f"(expected one of: {expected}). Silent fallback to Brain weights is disabled."
+        )
 
     def get_session(self, organ: str) -> ort.InferenceSession:
-        """Returns a cached or newly loaded ONNX session for the requested organ."""
-        organ_key = organ.upper()
-        if organ_key not in self._sessions:
-            model_path = _get_model_path(organ_key)
-            if not os.path.exists(model_path):
-                raise FileNotFoundError(
-                    f"No ONNX model found for organ '{organ_key}'. "
-                    f"Expected at: {model_path}"
-                )
-            self._sessions[organ_key] = ort.InferenceSession(model_path)
+        organ_key = organ.upper().strip()
+        path = self._resolve_path(organ_key)
+        if organ_key not in self._sessions or self._model_paths.get(organ_key) != path:
+            providers = ["CPUExecutionProvider"]
+            if "CUDAExecutionProvider" in ort.get_available_providers():
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            self._sessions[organ_key] = ort.InferenceSession(path, providers=providers)
+            self._model_paths[organ_key] = path
         return self._sessions[organ_key]
 
-    def preprocess(self, image_data: bytes, organ: str) -> Tuple[np.ndarray, Tuple[int, int]]:
-        """
-        Organ-aware image preprocessing.
-        Returns the preprocessed input tensor and the (H, W) used for this organ.
-        """
-        organ_key = organ.upper()
-        target_h, target_w = ORGAN_RESOLUTIONS.get(organ_key, (256, 256))
-
-        nparr = np.frombuffer(image_data, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Cannot decode image bytes.")
-
-        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        img_resized = cv2.resize(img_rgb, (target_w, target_h))
-
-        img_normalized = img_resized.astype(np.float32) / 255.0
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        img_std = (img_normalized - mean) / std
-
-        # [B, C, H, W]
-        tensor = np.expand_dims(np.transpose(img_std, (2, 0, 1)), axis=0)
-        return tensor, (target_h, target_w)
+    def get_model_path(self, organ: str) -> str:
+        return self._resolve_path(organ)
 
     def get_display_name(self, organ: str) -> str:
-        """Returns a human-readable detection mode name for the given organ."""
-        return ORGAN_DISPLAY_NAMES.get(organ.upper(), "Tumor Detection")
+        organ_key = organ.upper().strip()
+        return ORGAN_DISPLAY_NAMES.get(organ_key, f"{organ_key} Tumor Detection")
+
+    def get_registry_status(self) -> List[Dict[str, Any]]:
+        statuses: List[Dict[str, Any]] = []
+        for organ_key, candidates in ORGAN_MODEL_FILES.items():
+            resolved = None
+            for fname in candidates:
+                candidate_path = os.path.abspath(os.path.join(self._models_dir, fname))
+                if os.path.exists(candidate_path):
+                    resolved = fname
+                    break
+            res_h, res_w = ORGAN_RESOLUTIONS[organ_key]
+            statuses.append({
+                "organ": organ_key,
+                "display_name": ORGAN_DISPLAY_NAMES[organ_key],
+                "available": resolved is not None,
+                "model_file": resolved,
+                "resolution": [res_h, res_w],
+            })
+        return statuses
 
 
-# Singleton instance used across the application
 organ_router = OrganRouter()

@@ -1,171 +1,231 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import axios from 'axios';
-import { DashboardLayout } from '../components/DashboardLayout';
-import { UploadPanel } from '../components/UploadPanel';
-import { VisualizationPanel } from '../components/VisualizationPanel';
-import { UncertaintyPanel } from '../components/UncertaintyPanel';
-import { VQAPanel } from '../components/VQAPanel';
-import { RadiomicsPanel } from '../components/RadiomicsPanel';
-import { TemporalComparisonPanel } from '../components/TemporalComparisonPanel';
-import { OrganSelector, OrganKey } from '../components/OrganSelector';
-import { ConformalIntervalCard } from '../components/ConformalIntervalCard';
-import { FileText, Cpu, CheckCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { FileDown, AlertCircle } from 'lucide-react';
+import { PacsViewport, HeatmapPoint } from '../components/PacsViewport';
+import { ClinicalQADrawer, VQAScanContext } from '../components/ClinicalQADrawer';
+import { ReviewQueuePanel } from '../components/ReviewQueuePanel';
+import { TemporalComparisonPanel } from '../components/TemporalComparisonPanel';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1';
 
-// ---------------------------------------------------------------------------
-// Types (strict — no `any`)
-// ---------------------------------------------------------------------------
+type OrganKey = 'BRAIN' | 'LUNG' | 'LIVER' | 'PROSTATE';
+type ModeTab = 'analysis' | 'temporal' | 'queue';
 
-interface DicomMetadata {
-  patient_age: string;
-  modality: string;
-  slice_thickness: string;
-  dicom_valid: boolean;
-}
-
-interface ConformalResult {
-  lower_bound: number;
-  upper_bound: number;
-  coverage: number;
-  prediction_set: string[];
-}
-
-interface PredictionResult {
-  has_tumor: boolean;
-  tumor_probability: number;
-  confidence_score: number;
-}
-
-interface UncertaintyResult {
-  aleatoric: number;
-  epistemic: number;
-  total: number;
-  is_high_uncertainty: boolean;
-}
-
-interface HeatmapPoint {
-  x: number;
-  y: number;
-  value: number;
-}
-
-interface VisualizationResult {
-  bounding_boxes: number[][];
-  heatmap_data: HeatmapPoint[];
-}
-
-interface MetadataResult extends DicomMetadata {
-  model_used: string;
-  inference_time_ms: number;
-  calibrated: boolean;
-  registration_applied?: string;
-  organ_label: string;
-  organ: string;
-}
-
-interface AnalysisResults {
-  prediction: PredictionResult;
-  uncertainty: UncertaintyResult;
-  conformal: ConformalResult;
-  visualizations: VisualizationResult;
-  metadata: MetadataResult;
+interface OrganRegistryEntry {
+  organ: OrganKey;
+  display_name: string;
+  available: boolean;
+  model_file: string | null;
 }
 
 interface RadiomicsFeature {
   name: string;
+  label?: string;
   value: number;
+  mean?: number;
+  std?: number;
+  cv_percent?: number;
+  stable?: boolean;
+  status?: string;
   unit: string;
-  color: 'green' | 'amber' | 'red';
-  high_desc: string;
-  low_desc: string;
 }
 
-interface ControlAction {
-  reanalysis_performed: boolean;
-  message: string;
+interface AnalysisResults {
+  prediction: {
+    has_tumor: boolean;
+    tumor_probability: number;
+    confidence_score: number;
+  };
+  uncertainty: {
+    aleatoric: number;
+    epistemic: number;
+    total: number;
+    is_high_uncertainty: boolean;
+    abstain?: boolean;
+    abstention_reason?: string | null;
+    epistemic_threshold_percent?: number;
+    review_queue_id?: number;
+  };
+  conformal: {
+    lower_bound: number;
+    upper_bound: number;
+    coverage: number;
+    alpha?: number;
+    lambda_hat?: number;
+    calibrated?: boolean;
+    thresholds?: { core: number; mean: number; outer: number };
+    zone_areas_px?: { core: number; mean: number; outer: number; margin_band: number; total_px: number };
+    estimated_fnr?: number;
+    prediction_set: string[];
+    overlay_png_base64?: string;
+  };
+  visualizations: {
+    bounding_boxes: number[][];
+    heatmap_data: HeatmapPoint[];
+    overlay_png_base64?: string;
+    base_image_png?: string;
+  };
+  metadata: {
+    patient_age: string;
+    modality: string;
+    slice_thickness: string;
+    dicom_valid: boolean;
+    model_used: string;
+    model_file?: string;
+    inference_time_ms: number;
+    calibrated: boolean;
+    organ: string;
+    organ_label: string;
+    context_mode?: string;
+    tta_passes?: number;
+  };
+}
+
+interface UPRadiomicsPayload {
+  feature_list: RadiomicsFeature[];
+  retention_percent: number;
+  cv_threshold: number;
 }
 
 interface AnalyzeApiResponse {
   status: string;
   results: AnalysisResults;
   radiomics: RadiomicsFeature[];
-  control_actions: ControlAction;
+  up_radiomics?: UPRadiomicsPayload;
+  review_queue_id?: number | null;
 }
 
-// ---------------------------------------------------------------------------
-// Dashboard Page
-// ---------------------------------------------------------------------------
+const ORGAN_SHORT_LABELS: Record<OrganKey, string> = {
+  BRAIN: 'Brain MRI',
+  LUNG: 'Lung CT',
+  LIVER: 'Liver CT',
+  PROSTATE: 'Prostate MRI',
+};
 
-export default function DashboardPage() {
-  const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const [currentScanUrl, setCurrentScanUrl] = useState<string | null>(null);
-  const [currentFile, setCurrentFile] = useState<File | null>(null);
+export default function WorkstationPage() {
+  const [activeTab, setActiveTab] = useState<ModeTab>('analysis');
+  const [selectedOrgan, setSelectedOrgan] = useState<OrganKey>('BRAIN');
+  const [organStatus, setOrganStatus] = useState<Partial<Record<OrganKey, boolean>>>({
+    BRAIN: true,
+    LUNG: false,
+    LIVER: false,
+    PROSTATE: false,
+  });
+
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [scanUrl, setScanUrl] = useState<string | null>(null);
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [fileSize, setFileSize] = useState<number | null>(null);
+
   const [results, setResults] = useState<AnalysisResults | null>(null);
   const [radiomics, setRadiomics] = useState<RadiomicsFeature[]>([]);
-  const [controlAction, setControlAction] = useState<ControlAction | null>(null);
-  const [selectedOrgan, setSelectedOrgan] = useState<OrganKey>('BRAIN');
+  const [upRadiomics, setUpRadiomics] = useState<UPRadiomicsPayload | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const handleScanUpload = async (file: File, isBaseline: boolean) => {
-    if (isBaseline) return;
+  const [hideUnstable, setHideUnstable] = useState(false);
+  const [queueRefresh, setQueueRefresh] = useState(0);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [calibratedFnrPct, setCalibratedFnrPct] = useState<number | null>(null);
 
-    setCurrentFile(file);
-    setCurrentScanUrl(URL.createObjectURL(file));
+  useEffect(() => {
+    axios
+      .get<{ organs: OrganRegistryEntry[] }>(`${API_BASE}/organs`)
+      .then((res) => {
+        const next: Partial<Record<OrganKey, boolean>> = {};
+        for (const o of res.data.organs) next[o.organ] = o.available;
+        setOrganStatus(next);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+
+    axios
+      .get<{ FNR?: number }>(`${API_BASE}/benchmarks`)
+      .then((res) => {
+        if (typeof res.data.FNR === 'number') {
+          setCalibratedFnrPct(res.data.FNR * 100);
+        }
+      })
+      .catch(() => {
+        /* ignore */
+      });
+
+    axios
+      .get<{ items: Array<{ status: string }> }>(`${API_BASE}/review-queue`)
+      .then((res) => {
+        setPendingCount((res.data.items ?? []).filter((i) => i.status === 'pending').length);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+  }, [queueRefresh]);
+
+  const handleFileSelected = async (file: File) => {
+    setScanUrl(URL.createObjectURL(file));
+    setFileName(file.name);
+    setFileSize(file.size);
     setIsProcessing(true);
     setResults(null);
     setRadiomics([]);
+    setUpRadiomics(null);
+    setErrorBanner(null);
 
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('auto_calibrate', 'false');
-    formData.append('organ', selectedOrgan);
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('auto_calibrate', 'false');
+    fd.append('organ', selectedOrgan);
+    fd.append('alpha', '0.10');
 
     try {
-      const response = await axios.post<AnalyzeApiResponse>(
-        `${API_BASE}/analyze`,
-        formData,
-        { headers: { 'Content-Type': 'multipart/form-data' } }
-      );
-      setResults(response.data.results);
-      setRadiomics(response.data.radiomics ?? []);
-      setControlAction(response.data.control_actions);
+      const res = await axios.post<AnalyzeApiResponse>(`${API_BASE}/analyze`, fd);
+      setResults(res.data.results);
+      setRadiomics(res.data.radiomics ?? []);
+      setUpRadiomics(res.data.up_radiomics ?? null);
+      if (res.data.review_queue_id) setQueueRefresh((n) => n + 1);
     } catch (error) {
-      console.error('Error analyzing scan', error);
-      toast.error('Analysis failed. Is the backend running?');
+      let msg = 'Analysis request failed. Verify FastAPI backend on port 8000.';
+      if (axios.isAxiosError(error) && error.response?.data) {
+        const detail = error.response.data.detail;
+        if (typeof detail === 'string') {
+          msg = detail;
+        } else if (detail && typeof detail === 'object' && 'message' in detail) {
+          msg = String((detail as { message: unknown }).message);
+          setQueueRefresh((n) => n + 1);
+        }
+      }
+      setErrorBanner(msg);
+      toast.error(msg);
     } finally {
       setIsProcessing(false);
     }
   };
 
-  const handleDownloadReport = async () => {
+  const handleExportPdf = async () => {
     if (!results) return;
     try {
-      toast.loading('Generating Diagnostic Report…', { id: 'report' });
-      const formData = new FormData();
-      formData.append('results_json', JSON.stringify(results));
-
-      const response = await axios.post(`${API_BASE}/report`, formData, {
-        responseType: 'blob',
-      });
-
-      const url = window.URL.createObjectURL(new Blob([response.data]));
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', 'NeuroScan_Diagnostic_Report.pdf');
-      document.body.appendChild(link);
-      link.click();
-      link.parentNode?.removeChild(link);
-      toast.success('Report downloaded!', { id: 'report' });
+      const fd = new FormData();
+      fd.append(
+        'results_json',
+        JSON.stringify({ results, radiomics, up_radiomics: upRadiomics ?? {} })
+      );
+      const res = await axios.post(`${API_BASE}/report`, fd, { responseType: 'blob' });
+      const url = URL.createObjectURL(new Blob([res.data]));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'NEUROSCAN_Report.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast.success('PDF report exported.');
     } catch {
-      toast.error('Failed to generate report', { id: 'report' });
+      toast.error('PDF export failed.');
     }
   };
 
-  // Build scan context for VQA
-  const vqaScanContext = results
+  const vqaContext: VQAScanContext | null = results
     ? {
         tumor_probability: results.prediction.tumor_probability,
         epistemic_uncertainty: results.uncertainty.epistemic,
@@ -181,184 +241,371 @@ export default function DashboardPage() {
           dicom_valid: results.metadata.dicom_valid,
         },
         organ: selectedOrgan,
+        abstain: results.uncertainty.abstain,
+        crc_coverage: results.conformal.coverage,
+        crc_estimated_fnr: results.conformal.estimated_fnr,
+        up_radiomics_retention_percent: upRadiomics?.retention_percent,
       }
     : null;
 
-  const organLabel = results?.metadata.organ_label ?? `NeuroScan — ${selectedOrgan.charAt(0) + selectedOrgan.slice(1).toLowerCase()} Tumor Detection`;
+  const visibleFeatures = hideUnstable ? radiomics.filter((f) => f.stable !== false) : radiomics;
+  const stableCount = radiomics.filter((f) => f.stable !== false).length;
 
   return (
-    <DashboardLayout>
-      {/* Dynamic title bar */}
-      <div className="mb-4">
-        <h1 className="text-xl font-bold text-slate-100">
-          NeuroScan —{' '}
-          <span className="text-violet-400">{organLabel}</span>
-        </h1>
-        <p className="text-xs text-slate-500 mt-0.5">
-          MC Dropout · Conformal Prediction · SimpleITK · Radiomics · VQA
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Left Column */}
-        <div className="flex flex-col gap-6">
-          {/* Organ Selector */}
-          <div className="panel">
-            <OrganSelector
-              selectedOrgan={selectedOrgan}
-              onOrganChange={setSelectedOrgan}
-            />
+    <div className="min-h-screen bg-[#0B0E14] text-[#E2E8F0] flex flex-col">
+      {/* Compact Single Top Workstation Bar */}
+      <header className="h-12 px-4 bg-[#12161F] border-b border-[#1E2633] flex items-center justify-between gap-4 sticky top-0 z-40">
+        {/* Product Mark + Organ/Modality Selector */}
+        <div className="flex items-center gap-4 min-w-0">
+          <div className="flex items-center gap-2 whitespace-nowrap">
+            <span className="text-sm font-semibold tracking-tight text-[#F1F5F9]">NEUROSCAN</span>
+            <span className="text-[#475569]">·</span>
+            <span className="text-xs text-[#94A3B8] hidden sm:inline">Research Workstation</span>
           </div>
 
-          <UploadPanel onScanUpload={handleScanUpload} isProcessing={isProcessing} />
+          <div className="h-4 w-px bg-[#1E2633] hidden md:block" />
 
-          {/* System Status */}
-          <div className="panel flex flex-col">
-            <div className="panel-header">
-              <Cpu className="text-emerald-400" size={20} />
-              <h3 className="panel-title m-0">System Status</h3>
-            </div>
-            <div className="space-y-3">
-              <div className="flex justify-between items-center text-sm">
-                <span className="text-slate-400">Inference Engine</span>
-                <span className="text-emerald-400 font-medium bg-emerald-400/10 px-2 py-0.5 rounded border border-emerald-400/20 text-xs">
-                  Edge Optimized
-                </span>
-              </div>
-              {results?.metadata && (
-                <div className="flex justify-between items-center text-sm">
-                  <span className="text-slate-400">Inference Time</span>
-                  <span className="text-slate-200">{results.metadata.inference_time_ms} ms</span>
-                </div>
-              )}
-              {controlAction?.reanalysis_performed && (
-                <div className="mt-2 p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg text-xs text-blue-200">
-                  <span className="block font-semibold text-blue-400 mb-1">
-                    Self-Calibration Triggered
-                  </span>
-                  {controlAction.message}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Middle Column: Visualization */}
-        <VisualizationPanel
-          originalImageSrc={currentScanUrl}
-          heatmapData={results?.visualizations?.heatmap_data ?? []}
-          boundingBoxes={results?.visualizations?.bounding_boxes ?? []}
-          isProcessing={isProcessing}
-        />
-
-        {/* Right Column: Uncertainty + Conformal */}
-        <div className="flex flex-col gap-4">
-          <UncertaintyPanel results={results} />
-          <ConformalIntervalCard conformal={results?.conformal ?? null} />
-        </div>
-      </div>
-
-      {/* Diagnostic Summary + Report */}
-      <div className="panel mt-6 flex flex-col">
-        <div className="panel-header justify-between">
-          <div className="flex items-center gap-2">
-            <FileText className="text-purple-400" size={20} />
-            <h3 className="panel-title m-0">Diagnostic Summary</h3>
-          </div>
-          <button
-            onClick={handleDownloadReport}
-            className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            disabled={!results || isProcessing}
+          <select
+            aria-label="Organ and Modality Registry"
+            value={selectedOrgan}
+            onChange={(e) => {
+              setSelectedOrgan(e.target.value as OrganKey);
+              setErrorBanner(null);
+            }}
+            className="bg-[#0B0E14] border border-[#2C3749] rounded px-2.5 py-1 text-xs font-mono text-[#E2E8F0] outline-none focus:border-sky-400"
           >
-            Generate PDF Report
+            {(['BRAIN', 'LUNG', 'LIVER', 'PROSTATE'] as OrganKey[]).map((key) => {
+              const ready = organStatus[key] ?? false;
+              return (
+                <option key={key} value={key}>
+                  {ORGAN_SHORT_LABELS[key]} [{ready ? 'Active' : 'Unavailable'}]
+                </option>
+              );
+            })}
+          </select>
+        </div>
+
+        {/* Mode Tabs */}
+        <nav className="flex items-center h-full">
+          {(
+            [
+              { id: 'analysis', label: 'Scan Analysis' },
+              { id: 'temporal', label: 'Temporal Comparison' },
+              { id: 'queue', label: `Review Queue${pendingCount > 0 ? ` (${pendingCount})` : ''}` },
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`h-full px-3.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  active
+                    ? 'border-sky-400 text-[#F1F5F9]'
+                    : 'border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Actions + Single Subtle Non-Clinical Badge */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            disabled={!results || isProcessing}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-[#161B26] hover:bg-[#1E2633] border border-[#2C3749] text-[#E2E8F0] rounded disabled:opacity-40 transition-colors"
+          >
+            <FileDown size={13} />
+            Export PDF
           </button>
+          <span className="hidden xl:inline-flex text-[10px] font-mono uppercase tracking-wider text-[#94A3B8] border border-[#1E2633] bg-[#0B0E14] px-2 py-0.5 rounded">
+            Non-Clinical Research Prototype
+          </span>
         </div>
+      </header>
 
-        <div className="flex-1 bg-slate-950/50 rounded-lg border border-slate-800 p-4 space-y-4">
-          {!results ? (
-            <p className="text-slate-500 italic text-sm">Summary will appear here after analysis.</p>
-          ) : (
-            <>
-              <p className="text-slate-300 text-sm leading-relaxed">
-                The deep learning MC Dropout ensemble processed this{' '}
-                <strong className="text-slate-200">{selectedOrgan.toLowerCase()}</strong> scan
-                over 10 parallel passes. Based on inference,{' '}
-                <strong className={results.prediction.has_tumor ? 'text-red-400' : 'text-emerald-400'}>
-                  {results.prediction.has_tumor
-                    ? 'an anomalous lesion was detected'
-                    : 'no significant anomalies were detected'}
-                </strong>.
-              </p>
+      {/* Main Content Area */}
+      <main className="flex-1 p-3 max-w-[1680px] w-full mx-auto">
+        {errorBanner && (
+          <div className="mb-3 px-3.5 py-2 bg-red-500/10 border border-red-500/30 rounded flex items-center gap-2 text-xs text-red-300 font-mono">
+            <AlertCircle size={14} className="text-red-400 shrink-0" />
+            <span>{errorBanner}</span>
+          </div>
+        )}
 
-              {results.uncertainty.epistemic > 30.0 && (
-                <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-md">
-                  <span className="text-red-400 text-sm font-bold block mb-1">
-                    ⚠️ Clinical Warning Triggered
-                  </span>
-                  <span className="text-red-300 text-xs">
-                    Epistemic Uncertainty exceeded 30% ({results.uncertainty.epistemic}%).
-                    SimpleITK Image Registration was automatically applied to stabilise the
-                    prediction. Manual review required.
-                  </span>
+        {activeTab === 'analysis' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+            {/* Left / Center Viewport — 60% width (7 of 12 cols) */}
+            <div className="lg:col-span-7">
+              <PacsViewport
+                originalImageSrc={scanUrl}
+                baseImagePng={results?.visualizations.base_image_png ?? null}
+                fileName={fileName}
+                fileSizeBytes={fileSize}
+                overlayPngBase64={
+                  results?.conformal.overlay_png_base64 ?? results?.visualizations.overlay_png_base64 ?? null
+                }
+                heatmapData={results?.visualizations.heatmap_data ?? []}
+                boundingBoxes={results?.visualizations.bounding_boxes ?? []}
+                isProcessing={isProcessing}
+                modelFile={results?.metadata.model_file}
+                contextMode={results?.metadata.context_mode}
+                ttaPasses={results?.metadata.tta_passes}
+                inferenceMs={results?.metadata.inference_time_ms}
+                onFileSelected={handleFileSelected}
+              />
+            </div>
+
+            {/* Right Clinical Inspector — 40% width (5 of 12 cols) */}
+            <aside className="lg:col-span-5 flex flex-col gap-3">
+              {/* 1. Conformal Risk & Uncertainty Summary */}
+              <section className="bg-[#12161F] border border-[#1E2633] rounded-md overflow-hidden">
+                <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[#1E2633]">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#CBD5E1]">
+                    Conformal Risk &amp; Uncertainty
+                  </h2>
+                  {results ? (
+                    <span
+                      className={`text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded border ${
+                        results.uncertainty.abstain
+                          ? 'bg-rose-500/10 border-rose-500/40 text-rose-300'
+                          : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                      }`}
+                    >
+                      {results.uncertainty.abstain ? 'Abstain → Review Queue' : 'Pass'}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-mono text-[#64748B]">Awaiting scan</span>
+                  )}
                 </div>
-              )}
 
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="bg-slate-900 border border-slate-800 p-3 rounded-lg">
-                  <span className="block text-xs text-slate-500 mb-1">Tumor Probability</span>
-                  <span className="text-lg font-bold text-slate-200">
-                    {results.prediction.tumor_probability}%
-                  </span>
-                </div>
+                {!results ? (
+                  <div className="px-3.5 py-6 text-xs text-[#64748B] font-mono">
+                    Load a scan to inspect CRC 3-zone bounds and BALD uncertainty metrics.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#1E2633]">
+                    {/* Primary quantitative grid */}
+                    <div className="grid grid-cols-2 divide-x divide-[#1E2633]">
+                      <div className="px-3.5 py-2.5">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          Peak Tumor Probability
+                        </span>
+                        <span className="text-base font-semibold font-mono tabular-nums text-[#F1F5F9]">
+                          {results.prediction.tumor_probability.toFixed(2)}%
+                        </span>
+                      </div>
+                      <div className="px-3.5 py-2.5">
+                        {(() => {
+                          const estFnrPct = (results.conformal.estimated_fnr ?? 0) * 100;
+                          const isElevated = estFnrPct > 10.0 || Boolean(results.uncertainty.abstain);
+                          return (
+                            <>
+                              <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                                {isElevated ? 'Estimated Miss Risk' : 'Est. FNR (Cal ≤10%)'}
+                              </span>
+                              <div className="flex items-baseline gap-2 flex-wrap">
+                                <span
+                                  className={`text-base font-semibold font-mono tabular-nums ${
+                                    isElevated
+                                      ? estFnrPct > 20
+                                        ? 'text-rose-400'
+                                        : 'text-amber-300'
+                                      : 'text-emerald-400'
+                                  }`}
+                                >
+                                  {estFnrPct.toFixed(2)}%
+                                </span>
+                                {calibratedFnrPct !== null && (
+                                  <span className="text-[10px] font-mono tabular-nums text-[#64748B]">
+                                    Calibrated FNR: {calibratedFnrPct.toFixed(2)}%
+                                  </span>
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </div>
 
-                {/* Conformal interval replaces raw confidence */}
-                <div className="bg-slate-900 border border-slate-800 p-3 rounded-lg">
-                  <span className="block text-xs text-slate-500 mb-1">Conformal Interval</span>
-                  <span className="text-sm font-bold text-indigo-300">
-                    [{(results.conformal.lower_bound * 100).toFixed(1)}%,{' '}
-                    {(results.conformal.upper_bound * 100).toFixed(1)}%]
-                  </span>
-                </div>
+                    <div className="grid grid-cols-2 divide-x divide-[#1E2633]">
+                      <div className="px-3.5 py-2.5">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          Epistemic MI
+                        </span>
+                        <span className="text-sm font-semibold font-mono tabular-nums text-[#E2E8F0]">
+                          {results.uncertainty.epistemic.toFixed(2)}%
+                        </span>
+                        <span className="ml-1.5 text-[10px] font-mono text-[#64748B]">
+                          (thr {results.uncertainty.epistemic_threshold_percent ?? 25}%)
+                        </span>
+                      </div>
+                      <div className="px-3.5 py-2.5">
+                        <span className="block text-[10px] uppercase tracking-wider text-[#64748B]">
+                          Aleatoric Entropy
+                        </span>
+                        <span className="text-sm font-semibold font-mono tabular-nums text-[#E2E8F0]">
+                          {results.uncertainty.aleatoric.toFixed(2)}%
+                        </span>
+                        <span className="ml-1.5 text-[10px] font-mono text-[#64748B]">
+                          (tot {results.uncertainty.total.toFixed(2)}%)
+                        </span>
+                      </div>
+                    </div>
 
-                <div className="bg-slate-900 border border-slate-800 p-3 rounded-lg">
-                  <span className="block text-xs text-slate-500 mb-1">Total Uncertainty</span>
-                  <span className="text-lg font-bold text-slate-200">
-                    {results.uncertainty.total}%
-                  </span>
-                </div>
-
-                <div className="bg-slate-900 border border-slate-800 p-3 rounded-lg">
-                  <span className="block text-xs text-slate-500 mb-1">Calibration Node</span>
-                  <span className="text-lg font-bold text-slate-200 flex items-center gap-2">
-                    {results.metadata.calibrated ? (
-                      <>
-                        <CheckCircle size={16} className="text-emerald-500" /> Active
-                      </>
-                    ) : (
-                      <span className="text-slate-500">Idle</span>
+                    {/* 3-Zone Margin Areas */}
+                    {results.conformal.zone_areas_px && results.conformal.thresholds && (
+                      <div className="grid grid-cols-3 divide-x divide-[#1E2633] bg-[#0E121A] text-[11px] font-mono tabular-nums">
+                        <div className="px-3 py-2">
+                          <span className="flex items-center gap-1.5 text-[10px] text-[#94A3B8]">
+                            <span className="w-1.5 h-1.5 rounded-[1px] bg-[#EF4444]" />
+                            CORE (≥{results.conformal.thresholds.core})
+                          </span>
+                          <span className="text-[#E2E8F0] font-semibold">
+                            {results.conformal.zone_areas_px.core} px
+                          </span>
+                        </div>
+                        <div className="px-3 py-2">
+                          <span className="flex items-center gap-1.5 text-[10px] text-[#94A3B8]">
+                            <span className="w-1.5 h-1.5 rounded-[1px] bg-[#F59E0B]" />
+                            MEAN (≥{results.conformal.thresholds.mean})
+                          </span>
+                          <span className="text-[#E2E8F0] font-semibold">
+                            {results.conformal.zone_areas_px.mean} px
+                          </span>
+                        </div>
+                        <div className="px-3 py-2">
+                          <span className="flex items-center gap-1.5 text-[10px] text-[#94A3B8]">
+                            <span className="w-1.5 h-1.5 rounded-[1px] bg-[#10B981]" />
+                            OUTER (≥{results.conformal.thresholds.outer})
+                          </span>
+                          <span className="text-[#E2E8F0] font-semibold">
+                            {results.conformal.zone_areas_px.outer} px
+                          </span>
+                        </div>
+                      </div>
                     )}
-                  </span>
+
+                    <div className="px-3.5 py-2 flex items-center justify-between text-[11px] font-mono tabular-nums text-[#94A3B8]">
+                      <span>
+                        CRC {results.conformal.calibrated ? 'Calibrated' : 'Default'} · λ̂ ={' '}
+                        {results.conformal.lambda_hat?.toFixed(5) ?? '—'}
+                      </span>
+                      <span>
+                        Margin band: {results.conformal.zone_areas_px?.margin_band ?? 0} px
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* 2. UP-Radiomics Compact Data Table */}
+              <section className="bg-[#12161F] border border-[#1E2633] rounded-md overflow-hidden">
+                <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[#1E2633]">
+                  <div className="flex items-center gap-2.5">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[#CBD5E1]">
+                      UP-Radiomics
+                    </h2>
+                    {radiomics.length > 0 && (
+                      <span className="text-[10px] font-mono tabular-nums text-[#94A3B8]">
+                        {stableCount}/{radiomics.length} stable ({upRadiomics?.retention_percent.toFixed(1)}%)
+                      </span>
+                    )}
+                  </div>
+                  {radiomics.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setHideUnstable((v) => !v)}
+                      className={`text-[10px] font-mono px-2 py-0.5 rounded border transition-colors ${
+                        hideUnstable
+                          ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                          : 'bg-[#0B0E14] border-[#1E2633] text-[#94A3B8] hover:text-[#E2E8F0]'
+                      }`}
+                    >
+                      {hideUnstable ? 'Stable Only' : 'Filter >10%'}
+                    </button>
+                  )}
                 </div>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
 
-      {/* Radiomics Panel */}
-      <div className="mt-6">
-        <RadiomicsPanel features={radiomics} />
-      </div>
+                {radiomics.length === 0 ? (
+                  <div className="px-3.5 py-6 text-xs text-[#64748B] font-mono">
+                    Perturbation stability table (CV ≤ 10%) populates after scan analysis.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-[#0E121A] border-b border-[#1E2633] text-[10px] uppercase tracking-wider text-[#64748B]">
+                        <tr>
+                          <th className="px-3.5 py-2 font-medium">Feature</th>
+                          <th className="px-3 py-2 font-medium text-right">Value ± SD</th>
+                          <th className="px-3 py-2 font-medium text-right">CV %</th>
+                          <th className="px-3.5 py-2 font-medium text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1E2633] font-mono tabular-nums">
+                        {visibleFeatures.map((f) => {
+                          const isStable = f.stable !== false;
+                          const meanV = f.mean ?? f.value;
+                          const stdV = f.std ?? 0;
+                          const cvV = f.cv_percent ?? 0;
+                          return (
+                            <tr key={f.name} className="hover:bg-[#161B26]/50">
+                              <td className="px-3.5 py-1.5 font-sans text-[#CBD5E1] whitespace-nowrap">
+                                {f.label ?? f.name}
+                              </td>
+                              <td className="px-3 py-1.5 text-right text-[#E2E8F0] whitespace-nowrap">
+                                {meanV.toFixed(4)} ± {stdV.toFixed(4)}
+                              </td>
+                              <td
+                                className={`px-3 py-1.5 text-right whitespace-nowrap ${
+                                  isStable ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {cvV.toFixed(2)}%
+                              </td>
+                              <td className="px-3.5 py-1.5 text-right whitespace-nowrap">
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                                    isStable
+                                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                                  }`}
+                                >
+                                  {isStable ? 'Stable' : 'Filtered'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
 
-      {/* VQA Panel */}
-      <div className="mt-6">
-        <VQAPanel scanContext={vqaScanContext} apiBase={API_BASE} />
-      </div>
+              {/* 3. Collapsible Grounded Clinical Q&A Drawer */}
+              <ClinicalQADrawer scanContext={vqaContext} apiBase={API_BASE} />
+            </aside>
+          </div>
+        )}
 
-      {/* Temporal Comparison Panel */}
-      <div className="mt-6">
-        <TemporalComparisonPanel apiBase={API_BASE} />
-      </div>
-    </DashboardLayout>
+        {activeTab === 'temporal' && (
+          <TemporalComparisonPanel apiBase={API_BASE} organ={selectedOrgan} />
+        )}
+
+        {activeTab === 'queue' && (
+          <ReviewQueuePanel
+            apiBase={API_BASE}
+            refreshTrigger={queueRefresh}
+            onPendingCountChange={setPendingCount}
+          />
+        )}
+      </main>
+    </div>
   );
 }

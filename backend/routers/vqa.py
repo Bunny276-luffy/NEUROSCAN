@@ -1,28 +1,25 @@
 """
-Visual Question Answering (VQA) Router
-Grounds an LLM strictly in the numeric scan context — no hallucination beyond provided data.
+Visual Question Answering (VQA) Router.
+Grounds responses strictly in the numeric scan context (CRC 3-zone margins,
+Aleatoric vs Epistemic MI uncertainty, UP-Radiomics, and abstention status).
 """
-import os
-from typing import Any, Dict, List
+from __future__ import annotations
 
-import anthropic
+import json
+import os
+import time
+from typing import List, Optional
+
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+try:
+    import anthropic  # type: ignore[import-not-found]
+except ImportError:
+    anthropic = None  # optional dependency
 
 router = APIRouter()
-
-# ---------------------------------------------------------------------------
-# Pydantic Models
-# ---------------------------------------------------------------------------
-
-class BoundingBox(BaseModel):
-    x: float
-    y: float
-    w: float
-    h: float
-    confidence: float
 
 
 class DicomMetadata(BaseModel):
@@ -42,6 +39,10 @@ class ScanContext(BaseModel):
     bounding_boxes: List[List[float]] = []
     dicom_metadata: DicomMetadata = Field(default_factory=DicomMetadata)
     organ: str = "BRAIN"
+    abstain: bool = False
+    crc_coverage: Optional[float] = None
+    crc_estimated_fnr: Optional[float] = None
+    up_radiomics_retention_percent: Optional[float] = None
 
 
 class VQARequest(BaseModel):
@@ -55,80 +56,85 @@ class VQAResponse(BaseModel):
     disclaimer: str
 
 
-# ---------------------------------------------------------------------------
-# System Prompt Builder
-# ---------------------------------------------------------------------------
-
 def _build_system_prompt(ctx: ScanContext) -> str:
     boxes_text = (
         f"{len(ctx.bounding_boxes)} region(s) detected"
         if ctx.bounding_boxes
         else "No bounding boxes detected"
     )
-    return f"""You are NeuroScan's clinical AI assistant. You answer clinician questions
-STRICTLY based on the numerical scan context provided below.
-You MUST NOT invent, extrapolate, or suggest clinical conclusions beyond what the data states.
-If you cannot answer from the data, say: "The scan data does not provide enough information to answer that."
+    crc_line = (
+        f"{ctx.crc_coverage * 100:.0f}% target coverage, est. FNR {ctx.crc_estimated_fnr * 100:.2f}%"
+        if ctx.crc_coverage is not None and ctx.crc_estimated_fnr is not None
+        else "Not provided"
+    )
+    return f"""You are NeuroScan's clinical research AI assistant. Answer questions
+STRICTLY based on the numerical scan context below.
+Do not invent or extrapolate beyond provided values.
 
 === SCAN CONTEXT ===
-Organ Scanned        : {ctx.organ}
-Tumor Detected       : {"YES" if ctx.has_tumor else "NO"}
-Tumor Probability    : {ctx.tumor_probability:.1f}%
-Model Confidence     : {ctx.confidence_score:.1f}%
-Epistemic Uncertainty: {ctx.epistemic_uncertainty:.1f}%  (model knowledge gap)
-Aleatoric Uncertainty: {ctx.aleatoric_uncertainty:.1f}%  (data/image noise)
-Total Uncertainty    : {ctx.total_uncertainty:.1f}%
-Lesion Regions       : {boxes_text}
-Patient Age          : {ctx.dicom_metadata.patient_age}
-Modality             : {ctx.dicom_metadata.modality}
-Slice Thickness      : {ctx.dicom_metadata.slice_thickness}
+Organ Scanned          : {ctx.organ}
+Tumor Detected         : {"YES" if ctx.has_tumor else "NO"}
+Peak Tumor Probability : {ctx.tumor_probability:.1f}%
+Model Confidence       : {ctx.confidence_score:.1f}%
+Epistemic MI           : {ctx.epistemic_uncertainty:.2f}% (model knowledge gap)
+Aleatoric Entropy      : {ctx.aleatoric_uncertainty:.2f}% (data/image ambiguity)
+Total Predictive Ent.  : {ctx.total_uncertainty:.2f}%
+Abstained to Queue     : {"YES" if ctx.abstain else "NO"}
+CRC 3-Zone Margin      : {crc_line}
+UP-Radiomics Retention : {ctx.up_radiomics_retention_percent if ctx.up_radiomics_retention_percent is not None else "N/A"}%
+Lesion Regions         : {boxes_text}
+Patient Age            : {ctx.dicom_metadata.patient_age}
+Modality               : {ctx.dicom_metadata.modality}
+Slice Thickness        : {ctx.dicom_metadata.slice_thickness}
 === END CONTEXT ===
 
 Rules:
 1. Answer concisely in 2-4 sentences.
-2. Always end with uncertainty caveats if epistemic > 25%.
-3. Never recommend treatment — only describe what the scan data indicates.
-4. Use plain English, not jargon, unless the clinician's question uses jargon."""
+2. Highlight radiologist review if Abstained to Queue is YES.
+3. Never recommend treatment — research prototype only."""
 
 
-# ---------------------------------------------------------------------------
-# Streaming Endpoint
-# ---------------------------------------------------------------------------
+def _offline_grounded_answer(ctx: ScanContext) -> str:
+    finding = "a candidate lesion was detected" if ctx.has_tumor else "no significant lesion was detected"
+    abstain_note = (
+        "Because epistemic Mutual Information exceeded the abstention threshold, this scan was routed to the Radiologist Review Queue. "
+        if ctx.abstain
+        else "Epistemic Mutual Information remained below the abstention threshold. "
+    )
+    crc_note = (
+        f"The 3-Zone Conformal Risk Control safety margin targets {ctx.crc_coverage * 100:.0f}% coverage "
+        f"(estimated FNR: {ctx.crc_estimated_fnr * 100:.2f}%). "
+        if ctx.crc_coverage is not None and ctx.crc_estimated_fnr is not None
+        else ""
+    )
+    rad_note = (
+        f"UP-Radiomics retained {ctx.up_radiomics_retention_percent:.1f}% of features under the CV <= 10% stability criterion."
+        if ctx.up_radiomics_retention_percent is not None
+        else ""
+    )
+    return (
+        f"[OFFLINE GROUNDED SUMMARY — Research Prototype Only] "
+        f"For this {ctx.organ} scan, {finding} with a peak probability of {ctx.tumor_probability:.1f}% "
+        f"(confidence {ctx.confidence_score:.1f}%). "
+        f"Epistemic Mutual Information is {ctx.epistemic_uncertainty:.2f}% versus aleatoric entropy of "
+        f"{ctx.aleatoric_uncertainty:.2f}%. {abstain_note}{crc_note}{rad_note}"
+    ).strip()
+
 
 @router.post("/vqa/stream")
 async def vqa_stream(request: VQARequest) -> StreamingResponse:
-    """
-    Streams the LLM's answer token-by-token using Server-Sent Events.
-    The LLM is grounded strictly in the numeric scan_context.
-    """
+    """Streams an answer token-by-token using Server-Sent Events."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
-    
+
     def generate():
-        # Fallback simulated response if no real API key is provided
-        if not api_key or api_key == "your_anthropic_api_key_here":
-            import asyncio
-            import time
-            
-            # Simulated clinically-grounded response based on the context
-            ctx = request.scan_context
-            simulated_response = (
-                f"**[SIMULATED AI RESPONSE - NO API KEY DETECTED]**\n\n"
-                f"Based on the analysis of this {ctx.organ} scan, the MC Dropout ensemble "
-                f"has detected a lesion with a probability of {ctx.tumor_probability:.1f}%. "
-                f"The epistemic uncertainty is {ctx.epistemic_uncertainty:.1f}%, which indicates "
-                f"the model's knowledge gap is {'high' if ctx.epistemic_uncertainty > 20 else 'low'}, "
-                f"and the aleatoric uncertainty (data noise) is {ctx.aleatoric_uncertainty:.1f}%. "
-                f"With a {ctx.confidence_score:.1f}% confidence score, clinical correlation is strongly advised."
-            )
-            
-            words = simulated_response.split(" ")
-            for word in words:
+        if not api_key or api_key == "your_anthropic_api_key_here" or anthropic is None:
+            text = _offline_grounded_answer(request.scan_context)
+            for word in text.split(" "):
                 yield f"data: {json.dumps({'chunk': word + ' '})}\n\n"
-                time.sleep(0.05)
+                time.sleep(0.015)
             yield "data: [DONE]\n\n"
             return
 
-        # Real Anthropic call
         try:
             client = anthropic.Anthropic(api_key=api_key)
             system_prompt = _build_system_prompt(request.scan_context)
@@ -139,11 +145,10 @@ async def vqa_stream(request: VQARequest) -> StreamingResponse:
                 messages=[{"role": "user", "content": request.question}],
             ) as stream:
                 for text in stream.text_stream:
-                    # JSON encode the chunk so the frontend parser works smoothly
                     yield f"data: {json.dumps({'chunk': text})}\n\n"
             yield "data: [DONE]\n\n"
-        except Exception as e:
-            yield f"data: {json.dumps({'chunk': f'[ERROR] {str(e)}'})}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'chunk': f'[ERROR] {exc}'})}\n\n"
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -156,51 +161,41 @@ async def vqa_stream(request: VQARequest) -> StreamingResponse:
     )
 
 
-# ---------------------------------------------------------------------------
-# Non-streaming fallback (for testing / PDF reports)
-# ---------------------------------------------------------------------------
-
 @router.post("/vqa", response_model=VQAResponse)
 async def vqa_sync(request: VQARequest) -> VQAResponse:
-    """
-    Non-streaming VQA endpoint. Returns the complete answer in one response.
-    Useful for PDF report generation and automated pipelines.
-    """
+    """Non-streaming VQA endpoint with offline grounded fallback."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
+    if not api_key or api_key == "your_anthropic_api_key_here" or anthropic is None:
         return VQAResponse(
-            answer="VQA unavailable: ANTHROPIC_API_KEY not configured.",
-            confidence="N/A",
+            answer=_offline_grounded_answer(request.scan_context),
+            confidence="Offline (context-grounded summary)",
             disclaimer=(
-                "AI-generated response — not a clinical diagnosis. "
+                "Research & Educational Prototype Only — not clinically validated for diagnosis. "
                 "Always consult a qualified radiologist."
             ),
         )
 
     client = anthropic.Anthropic(api_key=api_key)
     system_prompt = _build_system_prompt(request.scan_context)
-
     message = client.messages.create(
         model="claude-sonnet-4-20250514",
         max_tokens=512,
         system=system_prompt,
         messages=[{"role": "user", "content": request.question}],
     )
-
     answer_text: str = message.content[0].text  # type: ignore[index]
 
-    uncertainty = request.scan_context.epistemic_uncertainty
+    ep = request.scan_context.epistemic_uncertainty
     confidence_label = (
-        "Low — high epistemic uncertainty" if uncertainty > 30
-        else "Moderate" if uncertainty > 15
-        else "High"
+        "Low — high epistemic MI (review queued)"
+        if request.scan_context.abstain or ep > 15
+        else "Moderate" if ep > 5 else "High"
     )
-
     return VQAResponse(
         answer=answer_text,
         confidence=confidence_label,
         disclaimer=(
-            "AI-generated response grounded in scan metrics only — "
-            "not a clinical diagnosis. Always consult a qualified radiologist."
+            "AI-generated response grounded in scan metrics only — not a clinical diagnosis. "
+            "Always consult a qualified radiologist."
         ),
     )

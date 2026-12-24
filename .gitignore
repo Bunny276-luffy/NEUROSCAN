@@ -7,6 +7,7 @@ __pycache__/
 env/
 venv/
 .venv/
+.venv-cuda/
 pip-log.txt
 pip-delete-this-directory.txt
 
@@ -25,10 +26,36 @@ build/
 
 # Environment Variables
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env*
+*.env
+
+# DB / uploads / logs
+*.db
+*.sqlite
+*.sqlite3
+tmp/
+temp/
+uploads/
+*.log
+
+# Datasets & raw training artifacts (keep exported .onnx + calibration + benchmark JSON tracked)
+data/
+datasets/
+*.pt
+*.pth
+*.ckpt
+*.onnx.data
+*.key
+backend/models/fl_key.key
+backend/scripts/dummy_data/
+
+# Explicitly allow tracked release artifacts under GitHub 50MB limit
+!backend/models/brain_unet.onnx
+!backend/models/calibration_params.json
+!backend/evaluation/benchmark_report.json
+!docs/
+!docs/screenshots/
+!docs/screenshots/*.png
 
 # IDEs
 .idea/
@@ -36,3 +63,4 @@ build/
 *.swp
 *.swo
 .DS_Store
+Thumbs.db

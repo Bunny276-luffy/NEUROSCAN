@@ -1,0 +1,19 @@
+{
+  "alpha": 0.1,
+  "target_coverage": 0.9,
+  "lambda_hat": 0.99914,
+  "tau_outer": 0.00086,
+  "tau_mean": 0.5,
+  "tau_core": 0.7,
+  "calibration_n": 141,
+  "calibration_empirical_fnr": 0.092872,
+  "calibration_crc_bound": 0.09926,
+  "clamped_tau_outer_preview": 0.01,
+  "q_hat": 0.991711,
+  "abstention_mi_threshold": 0.25,
+  "normalization": "imagenet",
+  "init_features": 32,
+  "dataset_source": "custom:F:\\FIXPROJECT\\NEUROSCAN-main\\data\\mri_dataset\\kaggle_3m",
+  "seed": 42,
+  "calibration_grid": "fine_log_linear_onnx_verified"
+}

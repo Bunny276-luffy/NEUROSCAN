@@ -15,14 +15,12 @@ class DiceBCELoss(nn.Module):
         super(DiceBCELoss, self).__init__()
 
     def forward(self, inputs, targets, smooth=1):
-        # Flatten probabilities and targets
-        inputs = torch.sigmoid(inputs).view(-1)
-        targets = targets.view(-1)
-        
-        intersection = (inputs * targets).sum()                            
-        dice_loss = 1 - (2.*intersection + smooth)/(inputs.sum() + targets.sum() + smooth)  
-        bce = nn.functional.binary_cross_entropy_with_logits(inputs, targets, reduction='mean')
-        
+        # Compute Dice on sigmoid probabilities, BCE directly on raw logits (no double sigmoid!)
+        probs = torch.sigmoid(inputs).view(-1)
+        targets_flat = targets.view(-1).float()
+        intersection = (probs * targets_flat).sum()
+        dice_loss = 1 - (2.0 * intersection + smooth) / (probs.sum() + targets_flat.sum() + smooth)
+        bce = nn.functional.binary_cross_entropy_with_logits(inputs.view(-1), targets_flat, reduction='mean')
         return bce + dice_loss
 
 def get_unet_model():
