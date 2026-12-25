@@ -20,35 +20,10 @@
 
 ## Live Cloud Deployment
 
-| Service | Platform | Live URL |
-| :--- | :--- | :--- |
-| **Frontend Workstation** | Vercel (Next.js 16) | [https://ai-health-alpha.vercel.app](https://ai-health-alpha.vercel.app) |
-| **Backend Core API** | Hugging Face Spaces (**16 GB RAM Free Tier**) | [https://yashasvi2007-neuroscan-backend.hf.space](https://yashasvi2007-neuroscan-backend.hf.space) |
-| **Interactive API Docs** | Hugging Face Spaces (Swagger / OpenAPI) | [https://yashasvi2007-neuroscan-backend.hf.space/docs](https://yashasvi2007-neuroscan-backend.hf.space/docs) |
-| **Gradio Status Card** | Hugging Face Spaces (`/gradio`) | [https://yashasvi2007-neuroscan-backend.hf.space/gradio](https://yashasvi2007-neuroscan-backend.hf.space/gradio) |
-| **HF Space Repository** | Hugging Face | [YASHASVI2007/neuroscan-backend](https://huggingface.co/spaces/YASHASVI2007/neuroscan-backend) |
+- **Live PACS Research Workstation (Vercel):** [https://ai-health-alpha.vercel.app](https://ai-health-alpha.vercel.app)
+- **Live FastAPI + ONNX Inference Backend (Hugging Face Spaces ZeroGPU):** [https://yashasvi2007-neuroscan-backend.hf.space](https://yashasvi2007-neuroscan-backend.hf.space)
 
-### Deploying / Updating the Hugging Face Space (`16 GB RAM Free Tier`)
-
-> Render's 512 MB RAM Free Tier runs out of memory on full 3D volumetric stacks. Hugging Face Spaces gives **2 vCPU / 16 GB RAM** free with zero CUDA wheels required.
-
-1. **Space setup:** [huggingface.co/spaces/YASHASVI2007/neuroscan-backend](https://huggingface.co/spaces/YASHASVI2007/neuroscan-backend) (`CPU basic · 2 vCPU · 16 GB RAM`, Free).
-   - **Docker SDK:** `Dockerfile` runs `uvicorn app:app --host 0.0.0.0 --port 7860` (set `sdk: docker` and `app_port: 7860` in the Space `README.md` YAML header).
-   - **Gradio SDK:** `app.py` mounts the Gradio status card at `/gradio` and serves all FastAPI `/api/v1/*` routes on port `7860` directly.
-2. **Upload / push the contents of `backend/`** to the Space root (including `app.py`, `main.py`, `Dockerfile`, `.dockerignore`, `requirements.txt`, `models/brain_unet.onnx`, `models/calibration_params.json`, `evaluation/benchmark_report.json`, `routers/`, and `services/`).
-3. **Verify health endpoints** once running:
-   - `GET https://yashasvi2007-neuroscan-backend.hf.space/` → `{"status": "online", ...}`
-   - `GET https://yashasvi2007-neuroscan-backend.hf.space/api/v1/organs` → `"BRAIN": {"available": true}`
-   - `GET https://yashasvi2007-neuroscan-backend.hf.space/docs` → Swagger UI
-   - `GET https://yashasvi2007-neuroscan-backend.hf.space/gradio` → Gradio status card
-4. **Vercel frontend env** (`https://ai-health-alpha.vercel.app`):
-   - Production defaults to `https://yashasvi2007-neuroscan-backend.hf.space/api/v1` automatically via `frontend/src/lib/api.ts`, or set explicitly in **Vercel → Environment Variables**:
-     ```env
-     NEXT_PUBLIC_API_URL=https://yashasvi2007-neuroscan-backend.hf.space/api/v1
-     ```
-
-> **Optional Backend Env Vars (HF Space → Settings → Variables):**
-> `ORT_INTRA_OP_NUM_THREADS` (default `2`), `INFERENCE_TTA_PASSES` (default `4`, set `8` for 2× per orientation), `VOLUME_BATCH_SIZE` (default `8`), `CORS_ORIGINS` (comma-separated extra origins; `https://ai-health-alpha.vercel.app`, `https://ai-health*.vercel.app`, `https://yashasvi2007-neuroscan-backend.hf.space`, `https://*.hf.space`, and `http://localhost:3000` are already allowed).
+> Larger bulk multi-slice patient folders run on the Hugging Face Space backend, and running `python backend/training/train_and_calibrate_mri.py --resume --epoch-sleep-s 10` on a local NVIDIA GPU further sharpens the 90% outer conformal margin.
 
 ---
 

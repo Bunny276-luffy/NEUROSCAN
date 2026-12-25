@@ -3,6 +3,15 @@ import uvicorn
 import gradio as gr
 from main import app as fastapi_app
 
+try:
+    import spaces
+
+    @spaces.GPU
+    def gpu_warmup():
+        return "ready"
+except Exception:
+    pass
+
 with gr.Blocks(title="NeuroScan Inference API") as demo:
     gr.Markdown("## NeuroScan FastAPI + ONNX Inference Backend\nAPI active at `/api/v1/*` and Swagger docs at `/docs`.")
 
