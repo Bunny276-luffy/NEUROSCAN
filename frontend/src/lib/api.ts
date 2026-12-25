@@ -1,4 +1,5 @@
-const PRODUCTION_BACKEND_ORIGIN = 'https://neuroscan-backend-as82.onrender.com';
+// Default live Hugging Face Space backend origin (overridable via NEXT_PUBLIC_API_URL).
+const PRODUCTION_BACKEND_ORIGIN = 'https://yashasvi2007-neuroscan-backend.hf.space';
 const LOCAL_BACKEND_ORIGIN = 'http://localhost:8000';
 
 /**
@@ -12,7 +13,7 @@ export function normalizeApiBase(rawUrl: string): string {
 }
 
 /**
- * Resolve the active backend API base URL across Vercel, Render, and local dev.
+ * Resolve the active backend API base URL across Vercel, Hugging Face Spaces, and local dev.
  * Supports NEXT_PUBLIC_API_URL, NEXT_PUBLIC_BACKEND_URL, and NEXT_PUBLIC_API_BASE_URL.
  */
 export function resolveApiBase(): string {

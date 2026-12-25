@@ -13,10 +13,13 @@ app = FastAPI(
     version="2.0.0",
 )
 
-# Configure CORS: explicit production + preview Vercel origins, localhost dev,
-# merged with any comma-separated origins in CORS_ORIGINS env var.
+# Configure CORS: explicit production Vercel origin + localhost dev, merged with
+# any comma-separated CORS_ORIGINS env var. Wildcard Vercel preview and Hugging
+# Face Spaces origins are matched via allow_origin_regex (Starlette does not
+# expand '*' inside allow_origins entries).
 DEFAULT_CORS_ORIGINS = [
     "https://ai-health-alpha.vercel.app",
+    "https://yashasvi2007-neuroscan-backend.hf.space",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
@@ -30,7 +33,7 @@ allowed_origins = list(dict.fromkeys(DEFAULT_CORS_ORIGINS + extra_origins))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https://ai-health.*\.vercel\.app",
+    allow_origin_regex=r"^https://(ai-health.*\.vercel\.app|.*\.hf\.space)$",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

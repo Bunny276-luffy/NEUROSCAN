@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env*
+# Exclude heavy PyTorch / legacy external-data model files not needed at runtime
+models/custom_unet.pt
+models/unet.onnx
+models/unet.onnx.data
+models/unet_repo/
+models/fl_key.key
+scripts/dummy_data/
+training/
+fl/
+tests/
+export_unet.py
+export_unet_local.py
+robust_downloader.py
